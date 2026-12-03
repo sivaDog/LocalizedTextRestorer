@@ -55,16 +55,68 @@ namespace LTR
 			return fs::path(buf).parent_path();
 		}
 
-		std::string GetGameLanguage()
+		std::string LanguageFromSettings(RE::INISettingCollection* a_collection, const char* a_name)
 		{
-			if (const auto ini = RE::INISettingCollection::GetSingleton()) {
-				if (const auto setting = ini->GetSetting("sLanguage:General"); setting && setting->GetType() == RE::Setting::Type::kString) {
-					if (const auto value = setting->GetString(); !value.empty()) {
-						return std::string(value);
-					}
+			if (!a_collection) {
+				return {};
+			}
+			for (const auto setting : a_collection->settings) {
+				if (!setting) {
+					continue;
+				}
+				const auto key = ToLower(setting->GetKey());
+				if (key != "slanguage:general" || setting->GetType() != RE::Setting::Type::kString) {
+					continue;
+				}
+				const auto value = std::string(setting->GetString());
+				REX::INFO("{}: sLanguage:General = \"{}\"", a_name, value);
+				if (!value.empty()) {
+					return value;
 				}
 			}
 			return {};
+		}
+
+		// Steam decides the game language and records it in the app manifest:
+		// <library>\steamapps\appmanifest_1716740.acf -> "language" "japanese"
+		std::string LanguageFromSteamManifest(const fs::path& a_gameDir)
+		{
+			static const std::map<std::string, std::string, std::less<>> steamToGame{
+				{ "english", "en" }, { "german", "de" }, { "french", "fr" }, { "spanish", "es" },
+				{ "italian", "it" }, { "japanese", "ja" }, { "polish", "pl" }, { "brazilian", "ptbr" },
+				{ "schinese", "zhhans" }
+			};
+			const auto manifest = a_gameDir.parent_path().parent_path() / "appmanifest_1716740.acf";
+			std::ifstream f(manifest);
+			std::string   line;
+			while (std::getline(f, line)) {
+				const auto k = line.find("\"language\"");
+				if (k == std::string::npos) {
+					continue;
+				}
+				const auto q1 = line.find('"', k + 10);
+				const auto q2 = q1 == std::string::npos ? q1 : line.find('"', q1 + 1);
+				if (q2 == std::string::npos) {
+					continue;
+				}
+				const auto steamLang = ToLower(std::string_view(line).substr(q1 + 1, q2 - q1 - 1));
+				REX::INFO("Steam manifest language: {}", steamLang);
+				if (const auto it = steamToGame.find(steamLang); it != steamToGame.end()) {
+					return it->second;
+				}
+			}
+			return {};
+		}
+
+		std::string GetGameLanguage(const fs::path& a_gameDir)
+		{
+			if (auto lang = LanguageFromSettings(RE::INISettingCollection::GetSingleton(), "INISettingCollection"); !lang.empty()) {
+				return lang;
+			}
+			if (auto lang = LanguageFromSettings(RE::INIPrefSettingCollection::GetSingleton(), "INIPrefSettingCollection"); !lang.empty()) {
+				return lang;
+			}
+			return LanguageFromSteamManifest(a_gameDir);
 		}
 
 		std::optional<RE::TESFormID> ToRuntimeFormID(const RE::TESFile* a_file, std::uint32_t a_localID)
@@ -135,7 +187,9 @@ namespace LTR
 	{
 		const auto started = std::chrono::steady_clock::now();
 
-		auto language = a_settings.languageOverride.empty() ? ToLower(GetGameLanguage()) : a_settings.languageOverride;
+		const auto gameDir = GetModuleDir(nullptr);
+		const auto dataDir = gameDir / "Data";
+		auto       language = a_settings.languageOverride.empty() ? ToLower(GetGameLanguage(gameDir)) : a_settings.languageOverride;
 		if (language.empty()) {
 			REX::WARN("Could not determine the game language (sLanguage:General). Nothing to do.");
 			return;
@@ -152,7 +206,6 @@ namespace LTR
 			return;
 		}
 
-		const auto dataDir = GetModuleDir(nullptr) / "Data";
 
 		// Loaded plugins, by lower-case file name.
 		std::map<std::string, RE::TESFile*> loaded;

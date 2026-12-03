@@ -25,7 +25,8 @@ every update and every language.
 
 The plugin runs once, after the game has finished loading data (`kPostDataLoad`):
 
-1. Read the game language (`sLanguage:General`). Do nothing for `en`.
+1. Read the game language (`sLanguage:General`; if the engine does not expose it, the language Steam
+   recorded in `appmanifest_1716740.acf`; or `Language=` in the ini). Do nothing for `en`.
 2. For every loaded plugin **without** the localized flag, read the file from `Data\` and
    collect the inline `FULL` text of every record that overrides a master's record.
 3. For each such record, find the same record in the plugin's **localized** masters (the last one
