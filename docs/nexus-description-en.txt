@@ -1,26 +1,16 @@
 [size=5][b]Localized Text Restorer[/b][/size]
 
-Playing Starfield in a language other than English? Community patches such as the [b]Unofficial Starfield Patch[/b] are not localized, so every vanilla record they touch shows its text in English — even when the patch never changed that text.
+When a non-localized plugin such as the [b]Unofficial Starfield Patch[/b] overrides a vanilla record without changing its text, the game shows that text in English. This SFSE plugin shows the game's own translation instead. No translation files needed, works for every game language.
 
-This SFSE plugin puts the game's [b]own official translation[/b] back for those texts. No translation files, no per-patch translations, every game language.
-
-[size=4][b]What it restores[/b][/size]
-[list]
-[*]Names (items, weapons, NPCs, perks, quests, locations, …)
-[*]Descriptions (perks and skill ranks, books, items)
-[*]Quest objectives
-[*]Quest log entries (Missions menu)
-[/list]
-With USFP 1.1.0 in a Japanese game: 476 strings.
+Restores names, descriptions, quest objectives and quest log entries.
 
 [size=4][b]How it decides[/b][/size]
-After the game loads, the plugin compares each English text in a non-localized plugin with the original English text of the master it overrides.
 [list]
-[*][b]Identical[/b] → the patch did not mean to change it → the official translation is shown.
-[*][b]Different[/b] → the patch author changed the text on purpose → it is left as is.
-[*]If a later plugin overrides the same record, that plugin wins (load order is respected).
+[*][b]Identical[/b] to the master's English text → the official translation is shown.
+[*][b]Different[/b] (changed on purpose by the patch author) → left as is.
+[*]A later plugin overrides the same record → that plugin wins.
 [/list]
-Nothing is written to your plugins or saves. Uninstall at any time.
+Nothing is written to plugins or saves.
 
 [size=4][b]Requirements[/b][/size]
 [list]
@@ -30,20 +20,7 @@ Nothing is written to your plugins or saves. Uninstall at any time.
 [/list]
 
 [size=4][b]Installation[/b][/size]
-Install with a mod manager, or copy [i]SFSE\Plugins\LocalizedTextRestorer.dll[/i] (and the .ini) into [i]Starfield\Data\[/i].
-If you used a translated copy of a patch (e.g. a Japanese USFP), you can disable it.
+Install with a mod manager. A translated copy of a patch (e.g. a Japanese USFP) is no longer needed.
 
-[size=4][b]Settings[/b][/size] (LocalizedTextRestorer.ini)
-[list]
-[*]Language= — force a language (default: the game's language)
-[*]RestoreDescriptions / RestoreQuestObjectives / RestoreQuestLog — turn parts off
-[*]UseCache=1 — first launch scans the masters (~10 s), later launches take ~1 s
-[*]VerboseLog=1 — list every restored / kept string in Documents\My Games\Starfield\SFSE\Logs\LocalizedTextRestorer.log
-[/list]
-
-[size=4][b]Not covered yet[/b][/size]
-A few rarer text fields (short names, dialogue lines, messages) — about 25 strings in USFP 1.1.0.
-
-[size=4][b]Source / permissions[/b][/size]
-MIT license. Patch authors (including the USFP team) are welcome to bundle, fork or adopt it.
-Built with CommonLibSF.
+[size=4][b]License[/b][/size]
+MIT. Patch authors, including the USFP team, are welcome to bundle or fork it.
