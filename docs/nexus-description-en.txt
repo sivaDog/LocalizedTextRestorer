@@ -20,7 +20,7 @@ Nothing is written to plugins or saves.
 [/list]
 
 [size=4][b]Installation[/b][/size]
-Install with a mod manager. A translated copy of a patch (e.g. a Japanese USFP) is no longer needed.
+Install with a mod manager.
 
 [size=4][b]License[/b][/size]
 MIT. Patch authors, including the USFP team, are welcome to bundle or fork it.
