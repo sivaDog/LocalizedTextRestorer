@@ -28,7 +28,7 @@ The plugin runs once, after the game has finished loading data (`kPostDataLoad`)
 1. Read the game language (`sLanguage:General`; if the engine does not expose it, the language Steam
    recorded in `appmanifest_1716740.acf`; or `Language=` in the ini). Do nothing for `en`.
 2. For every loaded plugin **without** the localized flag, read the file from `Data\` and
-   collect the inline `FULL` text of every record that overrides a master's record.
+   collect the inline text of every record that overrides a master's record.
 3. For each such record, find the same record in the plugin's **localized** masters (the last one
    in that plugin's master list that contains it — so DLC overrides of `Starfield.esm` are
    respected) and take its string ID.
@@ -39,18 +39,21 @@ The plugin runs once, after the game has finished loading data (`kPostDataLoad`)
      name). It is left alone.
 5. Before writing, check that the form still shows exactly this plugin's text at runtime. If a
    later plugin (localized or not) replaced it, nothing is touched, so load order is respected.
-6. Replace the runtime `TESFullName` of the form with the string from
-   `<master>_<language>.strings`.
+6. Restore the text (see the table below for how each field is handled).
 
 String tables are read from loose `Data\Strings\` files first, then from the master's
-`"<plugin> - *.ba2"` archives (GNRL, zlib). Nothing is written to disk and no plugin file is
-modified, so it is entirely save-game neutral: uninstalling the DLL brings the English text
-back.
+`"<plugin> - *.ba2"` archives (GNRL, zlib). No plugin file is modified, so it is entirely
+save-game neutral: uninstalling the DLL brings the English text back.
+
+The scan of the localized masters (≈10 s for `Starfield.esm` + `ShatteredSpace.esm`) is cached
+in `Documents\My Games\Starfield\SFSE\LocalizedTextRestorer.cache`; later launches take about
+one second. The cache key contains the size and time stamp of every involved master and the set
+of overridden records, so it is rebuilt automatically after any plugin update.
 
 A summary per plugin is written to `Documents\My Games\Starfield\SFSE\Logs\LocalizedTextRestorer.log`:
 
 ```
-unofficial starfield patch.esm: 165 overrides | 151 restored | 14 intentionally changed | 0 overridden by a later plugin | ...
+unofficial starfield patch.esm: 502 texts | restored 145 names, 11 descriptions, 172 objectives, 148 log entries | 17 intentionally changed | 0 overridden later | ...
 ```
 
 Set `VerboseLog=1` in `LocalizedTextRestorer.ini` to list every string.
@@ -62,17 +65,32 @@ Set `VerboseLog=1` in `LocalizedTextRestorer.ini` to list every string.
 * Text the patch *does* change stays English (correct: there is no official translation for it);
   those few strings can still be covered by a normal translation plugin.
 
-## Scope of version 0.1
+## Scope of version 0.2
 
-| Field | Status |
-| --- | --- |
-| `FULL` names of WEAP ARMO NPC_ PERK QUST LCTN CELL WRLD BOOK MISC CONT SPEL ALCH ACTI FLOR FURN DOOR TERM KEYM AMMO GBFM MGEF PNDT IRES PROJ FLST TMLM DIAL FACT RACE OMOD | done (list configurable) |
-| `DESC` (perk/book/item descriptions) | planned – loaded lazily by the engine, needs a hook on the description getter |
-| Quest objectives (`NNAM`) and log entries (`CNAM`) | planned – stored in quest sub-structures, need separate RE |
-| Other text (`SHRT`, `WABB`, `ATTX`, `ITXT`, INFO `NAM1`, MESG) | planned |
+| Field | How | Status |
+| --- | --- | --- |
+| `FULL` names of WEAP ARMO NPC_ PERK QUST LCTN CELL WRLD BOOK MISC CONT SPEL ALCH ACTI FLOR FURN DOOR TERM KEYM AMMO GBFM MGEF PNDT IRES PROJ FLST TMLM DIAL FACT RACE OMOD | `TESFullName` replaced in memory | done (list configurable) |
+| `DESC` (perk, book, item descriptions) | the engine re-reads descriptions from the owner file on demand; the form's `TESDescription` offsets are pointed at the master's record and `TESForm::GetDescriptionOwnerFile()` (vfunc `0x21`) returns the master for these forms | done |
+| Quest objectives (`QUST NNAM`) | `BGSQuestObjective` display text (`TESQuest+0x148` array) replaced in memory | done |
+| Quest log entries (`QUST CNAM`) | the engine re-reads them from the owner file; the three call sites of `TESQuestStageItem::GetLogEntry` (ID 68753) are hooked and answer from a table keyed by quest, stage index and item index | done |
+| Other text (`SHRT`, `WABB`, `ATTX`, `ITXT`, INFO `NAM1`, MESG) | | not yet (≈25 strings in USFP 1.1.0) |
 
-For USFP 1.1.0 the remaining planned fields account for roughly 450 of the ~750 identical
-strings (mainly 171 quest objectives, 148 log entries and 87 perk descriptions).
+For USFP 1.1.0 this restores 476 strings in a Japanese game.
+
+### Version safety
+
+Structure offsets, the vtable slot and the Address Library IDs above were reverse-engineered on
+Starfield **1.16.244**. On any other runtime the plugin logs a warning and does nothing. Each
+hooked call site is also checked (`E8` call to the expected function) before it is patched.
+
+### Reverse-engineering notes (1.16.244)
+
+* `TESDescription`: `fileOffset` = record header offset in the owner file, `chunkOffset` =
+  absolute offset of the `DESC` subrecord header, `descriptionText.id` = string ID.
+* `TESQuestStageItem::GetLogEntry(item, quest)` (ID 68753) gets the owner file from ID 68523.
+  Localized owner: resolves the ID at `item+0x30`. Non-localized owner: re-reads the `QUST`
+  record, finds the first `INDX` whose stage index equals `*(u16*)(*(item+0x48)+0x10)`, counts
+  `QSDT` entries up to `*(u8*)(item+0x50)` and returns the following `CNAM`.
 
 ## Requirements
 
@@ -104,9 +122,9 @@ The DLL ends up in `build\windows\x64\releasedbg\`. Set `XSE_SF_MODS_PATH` or
 
 | File | Purpose |
 | --- | --- |
-| `src/PluginFile.*` | Minimal reader for plugin files: TES4 header, group walking, compressed records, first `FULL` per record |
-| `src/StringTables.*` | Loads `.strings` tables from loose files or BA2 (GNRL) archives |
-| `src/Restorer.*` | The algorithm above |
+| `src/PluginFile.*` | Minimal reader for plugin files: TES4 header, group walking, compressed records, subrecords |
+| `src/StringTables.*` | Loads `.strings` / `.dlstrings` tables from loose files or BA2 (GNRL) archives |
+| `src/Restorer.*` | The algorithm above, scan cache, description / quest log hooks |
 | `src/main.cpp` | SFSE entry point |
 
 ## Credits & license

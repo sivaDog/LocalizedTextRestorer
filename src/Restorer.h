@@ -6,7 +6,6 @@ namespace LTR
 	{
 		std::string                     languageOverride;  // empty = use the game's sLanguage:General
 		bool                            verbose{ false };
-		bool                            diagnostic{ false };
 		bool                            descriptions{ true };
 		bool                            objectives{ true };
 		bool                            logEntries{ true };

@@ -728,7 +728,6 @@ namespace LTR
 		s.languageOverride = ToLower(buf);
 
 		s.verbose = REX::W32::GetPrivateProfileIntA("General", "VerboseLog", 0, ini.c_str()) != 0;
-		s.diagnostic = REX::W32::GetPrivateProfileIntA("General", "DiagnosticMode", 0, ini.c_str()) != 0;
 		s.descriptions = REX::W32::GetPrivateProfileIntA("General", "RestoreDescriptions", 1, ini.c_str()) != 0;
 		s.objectives = REX::W32::GetPrivateProfileIntA("General", "RestoreQuestObjectives", 1, ini.c_str()) != 0;
 		s.logEntries = REX::W32::GetPrivateProfileIntA("General", "RestoreQuestLog", 1, ini.c_str()) != 0;
