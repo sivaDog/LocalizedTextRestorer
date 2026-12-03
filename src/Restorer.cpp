@@ -145,7 +145,7 @@ namespace LTR
 			kName,       // FULL           (.strings)   - TESFullName
 			kDesc,       // DESC           (.dlstrings) - TESDescription, read lazily from the owner file
 			kObjective,  // QUST NNAM      (.strings)   - quest objective display text
-			kLogEntry    // QUST CNAM      (.dlstrings) - not restored yet (diagnostic only)
+			kLogEntry    // QUST CNAM      (.dlstrings) - quest log entry, served through a GetLogEntry hook
 		};
 
 		constexpr std::string_view FieldName(Field a_field)
@@ -165,7 +165,7 @@ namespace LTR
 		struct TextField
 		{
 			Field                 field;
-			std::uint32_t         index;        // objective index for NNAM, ordinal for CNAM, 0 otherwise
+			std::uint32_t         index;        // objective index for NNAM, (stage << 8) | item for CNAM, 0 otherwise
 			std::span<const char> data;         // inline text (non-localized) or 4-byte string ID (localized)
 			std::uint64_t         chunkOffset;  // absolute file offset of the subrecord header, 0 if compressed
 		};
@@ -194,9 +194,32 @@ namespace LTR
 			}
 
 			std::optional<std::uint32_t> objective;
-			std::uint32_t                logIndex = 0;
+			std::optional<std::uint16_t> stage;       // current INDX stage index
+			std::uint32_t                item = 0;    // QSDT ordinal within the stage
+			std::optional<std::uint32_t> logKey;      // (stage << 8) | item of the current QSDT
+			std::unordered_set<std::uint16_t> seenStages;
 			for (const auto& sub : a_rec.subrecords) {
 				switch (sub.sig) {
+				case Sig("INDX"):
+					stage.reset();
+					logKey.reset();
+					if (sub.data.size() >= 2) {
+						std::uint16_t idx;
+						std::memcpy(&idx, sub.data.data(), 2);
+						// The engine only reads the first INDX block of a stage index.
+						if (seenStages.insert(idx).second) {
+							stage = idx;
+							item = 0;
+						}
+					}
+					break;
+				case Sig("QSDT"):
+					if (stage && item < 256) {
+						logKey = (static_cast<std::uint32_t>(*stage) << 8) | item++;
+					} else {
+						logKey.reset();
+					}
+					break;
 				case Sig("FULL"):
 					if (!haveName && a_nameTypes.contains(a_rec.sig)) {
 						out.push_back({ Field::kName, 0, sub.data, chunk(sub) });
@@ -204,6 +227,8 @@ namespace LTR
 					}
 					break;
 				case Sig("QOBJ"):
+					stage.reset();
+					logKey.reset();
 					if (sub.data.size() >= 2) {
 						std::uint16_t idx;
 						std::memcpy(&idx, sub.data.data(), 2);
@@ -215,6 +240,8 @@ namespace LTR
 				case Sig("ALLS"):
 				case Sig("ALCS"):
 					objective.reset();  // alias section starts, no more objectives
+					stage.reset();
+					logKey.reset();
 					break;
 				case Sig("NNAM"):
 					if (objective) {
@@ -222,7 +249,10 @@ namespace LTR
 					}
 					break;
 				case Sig("CNAM"):
-					out.push_back({ Field::kLogEntry, logIndex++, sub.data, chunk(sub) });
+					if (logKey) {
+						out.push_back({ Field::kLogEntry, *logKey, sub.data, chunk(sub) });
+						logKey.reset();  // only the first CNAM after a QSDT is read
+					}
 					break;
 				default:
 					break;
@@ -337,6 +367,93 @@ namespace LTR
 		}
 
 		// ---------------------------------------------------------------------------------------
+		// Quest log entries
+		//
+		// Log entries are not kept in memory either. TESQuestStageItem::GetLogEntry (ID 68753,
+		// 1.16.244: "const char* (TESQuestStageItem*, TESQuest*)") asks ID 68523 for the quest's
+		// owner file; for a non-localized owner it re-reads the quest record and returns the CNAM
+		// that follows QSDT #item (item+0x50) of the first INDX block whose index equals the
+		// stage's (item+0x48 -> stage+0x10). We hook the three call sites and answer from a table
+		// built at load time, keyed by quest and (stage << 8) | item.
+		// ---------------------------------------------------------------------------------------
+
+		constexpr REL::ID kGetLogEntry{ 68753 };
+		constexpr REL::ID kGetQuestOwnerFile{ 68523 };
+
+		using GetLogEntryFn = const char* (*)(void*, RE::TESForm*);
+
+		std::unordered_map<const RE::TESForm*, std::unordered_map<std::uint32_t, std::string>> g_logEntries;  // read-only after install
+		GetLogEntryFn                                                                         g_getLogEntry = nullptr;
+
+		RE::TESFile* GetQuestOwnerFile(RE::TESForm* a_quest)
+		{
+			using Fn = RE::TESFile* (*)(RE::TESForm*);
+			return reinterpret_cast<Fn>(kGetQuestOwnerFile.address())(a_quest);
+		}
+
+		std::optional<std::uint32_t> LogEntryKey(const void* a_item) noexcept
+		{
+			const auto base = static_cast<const std::byte*>(a_item);
+			const void*   stage = nullptr;
+			std::uint16_t stageIndex = 0;
+			std::uint8_t  itemIndex = 0;
+			if (!SafeCopy(&stage, base + 0x48, sizeof(stage)) || !stage ||
+				!SafeCopy(&stageIndex, static_cast<const std::byte*>(stage) + 0x10, sizeof(stageIndex)) ||
+				!SafeCopy(&itemIndex, base + 0x50, sizeof(itemIndex))) {
+				return std::nullopt;
+			}
+			return (static_cast<std::uint32_t>(stageIndex) << 8) | itemIndex;
+		}
+
+		const char* GetLogEntryHook(void* a_item, RE::TESForm* a_quest)
+		{
+			if (a_item && a_quest) {
+				if (const auto q = g_logEntries.find(a_quest); q != g_logEntries.end()) {
+					if (const auto key = LogEntryKey(a_item)) {
+						if (const auto e = q->second.find(*key); e != q->second.end()) {
+							return e->second.c_str();
+						}
+					}
+				}
+			}
+			return g_getLogEntry(a_item, a_quest);
+		}
+
+		// Call sites of GetLogEntry in 1.16.244. Each one is verified before it is patched.
+		struct CallSite
+		{
+			std::uint64_t id;      // function containing the call (0 = raw offset)
+			std::uintptr_t offset;  // from the function, or from the image base when id == 0
+		};
+		constexpr std::array kLogEntryCallSites{
+			CallSite{ 66862, 0xAD },
+			CallSite{ 66863, 0xAC },
+			CallSite{ 0, 0xD1E0BB },
+		};
+
+		std::size_t InstallLogEntryHooks()
+		{
+			const auto target = kGetLogEntry.address();
+			std::size_t installed = 0;
+			for (const auto& site : kLogEntryCallSites) {
+				const auto src = site.id ? REL::ID(site.id).address() + site.offset : REL::Offset(site.offset).address();
+				std::uint8_t  op = 0;
+				std::int32_t  rel = 0;
+				if (!SafeCopy(&op, reinterpret_cast<const void*>(src), 1) || !SafeCopy(&rel, reinterpret_cast<const void*>(src + 1), 4) ||
+					op != 0xE8 || src + 5 + rel != target) {
+					REX::WARN("GetLogEntry call site {:#x} does not match; skipped", src - REX::FModule::GetExecutingModule().GetBaseAddress());
+					continue;
+				}
+				const auto original = REL::GetTrampoline().write_call<5>(src, &GetLogEntryHook);
+				if (!g_getLogEntry) {
+					g_getLogEntry = reinterpret_cast<GetLogEntryFn>(original);
+				}
+				++installed;
+			}
+			return installed;
+		}
+
+		// ---------------------------------------------------------------------------------------
 
 		struct NonLocalizedPlugin
 		{
@@ -389,6 +506,7 @@ namespace LTR
 			std::size_t names{ 0 };
 			std::size_t descriptions{ 0 };
 			std::size_t objectives{ 0 };
+			std::size_t logEntries{ 0 };
 		};
 	}
 
@@ -405,6 +523,7 @@ namespace LTR
 		s.diagnostic = REX::W32::GetPrivateProfileIntA("General", "DiagnosticMode", 0, ini.c_str()) != 0;
 		s.descriptions = REX::W32::GetPrivateProfileIntA("General", "RestoreDescriptions", 1, ini.c_str()) != 0;
 		s.objectives = REX::W32::GetPrivateProfileIntA("General", "RestoreQuestObjectives", 1, ini.c_str()) != 0;
+		s.logEntries = REX::W32::GetPrivateProfileIntA("General", "RestoreQuestLog", 1, ini.c_str()) != 0;
 
 		REX::W32::GetPrivateProfileStringA("General", "RecordTypes", "", buf, sizeof(buf), ini.c_str());
 		s.recordTypes = ParseTypes(buf[0] ? std::string_view(buf) : kDefaultTypes);
@@ -459,6 +578,8 @@ namespace LTR
 				return a_settings.descriptions;
 			case Field::kObjective:
 				return a_settings.objectives;
+			case Field::kLogEntry:
+				return a_settings.logEntries;
 			default:
 				return false;
 			}
@@ -703,6 +824,18 @@ namespace LTR
 				case Field::kObjective:
 					objectiveMap.emplace(pt.text, *tr);
 					break;
+				case Field::kLogEntry:
+					// Winner check: the engine reads log entries from this plugin's record.
+					if (GetQuestOwnerFile(form) != plugin.file) {
+						++st.notWinner;
+						break;
+					}
+					g_logEntries[form][pt.index] = *tr;
+					++st.logEntries;
+					if (a_settings.verbose) {
+						REX::INFO("  fix   QUST CNAM {:08X} stage {} item {} \"{:.60}\" -> \"{:.60}\"", *formID, pt.index >> 8, pt.index & 0xFF, pt.text, *tr);
+					}
+					break;
 				default:
 					break;
 				}
@@ -733,16 +866,25 @@ namespace LTR
 			}
 		}
 
+		if (!g_logEntries.empty()) {
+			const auto sites = InstallLogEntryHooks();
+			REX::INFO("Hooked {}/{} GetLogEntry call sites", sites, kLogEntryCallSites.size());
+			if (sites == 0) {
+				g_logEntries.clear();
+			}
+		}
+
 		Stats total;
 		for (std::size_t i = 0; i < plugins.size(); ++i) {
 			const auto& st = stats[i];
 			total.names += st.names;
 			total.descriptions += st.descriptions;
 			total.objectives += st.objectives;
-			REX::INFO("{}: {} texts | restored {} names, {} descriptions, {} objectives | {} intentionally changed | {} overridden later | {} no localized source | {} no translation | {} form missing | {} compressed",
-				plugins[i].name, st.texts, st.names, st.descriptions, st.objectives, st.changed, st.notWinner, st.noSource, st.missingTranslation, st.noForm, st.compressed);
+			total.logEntries += st.logEntries;
+			REX::INFO("{}: {} texts | restored {} names, {} descriptions, {} objectives, {} log entries | {} intentionally changed | {} overridden later | {} no localized source | {} no translation | {} form missing | {} compressed",
+				plugins[i].name, st.texts, st.names, st.descriptions, st.objectives, st.logEntries, st.changed, st.notWinner, st.noSource, st.missingTranslation, st.noForm, st.compressed);
 		}
-		REX::INFO("Restored {} names, {} descriptions, {} quest objectives in {} ms", total.names, total.descriptions, total.objectives,
+		REX::INFO("Restored {} names, {} descriptions, {} quest objectives, {} quest log entries in {} ms", total.names, total.descriptions, total.objectives, total.logEntries,
 			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
 	}
 }

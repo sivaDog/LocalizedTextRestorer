@@ -36,9 +36,9 @@ namespace LTR
 		struct Scanner
 		{
 			const std::vector<Target>&         targets;
-			std::vector<std::uint32_t>         dwordTargets;
+			std::vector<std::pair<std::uint32_t, std::string>> dwordTargets;
 			std::unordered_set<std::uintptr_t> visited;
-			std::size_t                        budget{ 2'000'000 };
+			std::size_t                        budget{ 8'000'000 };
 			std::vector<std::string>           hits;
 
 			std::optional<std::string> MatchText(std::uintptr_t a_ptr)
@@ -70,9 +70,9 @@ namespace LTR
 					if (!SafeCopy(&dw, reinterpret_cast<const void*>(a_base + off), 4)) {
 						return;
 					}
-					for (const auto d : dwordTargets) {
+					for (const auto& [d, label] : dwordTargets) {
 						if (dw == d && d != 0) {
-							hits.push_back(std::format("{}+{:#x} = dword {:#x}", a_path, off, d));
+							hits.push_back(std::format("{}+{:#x} = {} ({:#x})", a_path, off, label, d));
 						}
 					}
 					if (off % 8 != 0) {
@@ -91,7 +91,7 @@ namespace LTR
 						continue;
 					}
 					if (a_depth > 0) {
-						Scan(q, a_depth >= 2 ? 0x200 : 0x100, a_depth - 1, std::format("{}+{:#x}>", a_path, off));
+						Scan(q, a_depth >= 3 ? 0x200 : 0x100, a_depth - 1, std::format("{}+{:#x}>", a_path, off));
 					}
 				}
 			}
@@ -183,94 +183,99 @@ namespace LTR
 			masters.push_back(ToLower(m));
 		}
 
-		// 1) Overridden descriptions in the patch.
-		int descCount = 0;
-		int questCount = 0;
-		(void)Plugin::ForEachRecord(patchPath, { Sig("PERK"), Sig("BOOK"), Sig("ALCH"), Sig("QUST") }, [&](const Plugin::Record& a_rec) {
+		// Quest log entries (CNAM): find where the runtime keeps them.
+		struct LogInfo
+		{
+			std::uint32_t local;
+			RE::TESForm*  form;
+			std::vector<std::pair<std::uint32_t, std::string>> targets;
+			std::string   label;
+		};
+		std::vector<LogInfo> quests;
+		(void)Plugin::ForEachRecord(patchPath, { Sig("QUST") }, [&](const Plugin::Record& a_rec) {
 			const auto mi = a_rec.formID >> 24;
-			if (mi >= masters.size()) {
-				return;
-			}
-			const auto id = RuntimeID(loaded, masters[mi], a_rec.formID & 0xFFFFFF);
-			const auto form = id ? RE::TESForm::LookupByID(*id) : nullptr;
-			if (!form) {
-				return;
-			}
-
-			if (a_rec.sig != Sig("QUST")) {
-				if (descCount < 8) {
-					for (const auto& sub : a_rec.subrecords) {
-						if (sub.sig == Sig("DESC")) {
-							LogDescription("patch", form, a_rec, patchName);
-							++descCount;
-							break;
-						}
-					}
-				}
-				return;
-			}
-
-			if (questCount >= 3) {
-				return;
-			}
-			std::vector<Target> targets;
-			std::map<std::uint32_t, int> counter;
-			for (const auto& sub : a_rec.subrecords) {
-				if (sub.sig == Sig("NNAM") || sub.sig == Sig("CNAM") || sub.sig == Sig("FULL")) {
-					const auto text = TextOf(sub.data);
-					if (text.size() >= 3) {
-						targets.push_back({ std::format("{}#{} \"{}\"", Plugin::SigToString(sub.sig), counter[sub.sig]++, text.substr(0, 40)), std::string(text) });
-					}
-				}
-			}
-			bool hasCNAM = std::ranges::any_of(targets, [](const Target& t) { return t.label.starts_with("CNAM"); });
-			if (!hasCNAM) {
-				return;
-			}
-			++questCount;
-			REX::INFO("[QUST] {:08X} record@{:#x} owner={} targets={}", form->GetFormID(), a_rec.fileOffset,
-				form->GetDescriptionOwnerFile() ? form->GetDescriptionOwnerFile()->fileName : "(null)", targets.size());
-			for (const auto& t : targets) {
-				REX::INFO("[QUST]   target {}", t.label);
-			}
-			Scanner scanner{ targets };
-			scanner.dwordTargets.push_back(static_cast<std::uint32_t>(a_rec.fileOffset));
-			for (const auto& sub : a_rec.subrecords) {
-				if (sub.sig == Sig("CNAM")) {
-					// absolute offset of the CNAM chunk header (what TESDescription::chunkOffset holds for DESC)
-					scanner.dwordTargets.push_back(static_cast<std::uint32_t>(a_rec.fileOffset + 24 + sub.offset - 6));
-				}
-			}
-			scanner.Scan(reinterpret_cast<std::uintptr_t>(form), 0x400, 3, "quest");
-			for (const auto& h : scanner.hits) {
-				REX::INFO("[QUST]   hit {}", h);
-			}
-			REX::INFO("[QUST]   {} hits, budget left {}", scanner.hits.size(), scanner.budget);
-		}, error);
-
-		// 2) Untouched vanilla perks for comparison.
-		int vanilla = 0;
-		const auto sfPath = a_dataDir / "Starfield.esm";
-		(void)Plugin::ForEachRecord(sfPath, { Sig("PERK") }, [&](const Plugin::Record& a_rec) {
-			if (vanilla >= 6 || (a_rec.formID >> 24) != 0) {
+			if (quests.size() >= 3 || mi >= masters.size() || masters[mi] != "starfield.esm") {
 				return;
 			}
 			const auto form = RE::TESForm::LookupByID(a_rec.formID & 0xFFFFFF);
 			if (!form) {
 				return;
 			}
-			const auto owner = form->GetDescriptionOwnerFile();
-			if (!owner || ToLower(owner->fileName) != "starfield.esm") {
-				return;
-			}
+			LogInfo q{ a_rec.formID & 0xFFFFFF, form, {}, std::format("patch quest {:08X}", a_rec.formID & 0xFFFFFF) };
+			int n = 0;
 			for (const auto& sub : a_rec.subrecords) {
-				if (sub.sig == Sig("DESC")) {
-					LogDescription("vanilla", form, a_rec, "Starfield.esm");
-					++vanilla;
-					break;
+				if (sub.sig == Sig("CNAM")) {
+					const auto abs = static_cast<std::uint32_t>(a_rec.fileOffset + 24 + sub.offset - 6);
+					q.targets.push_back({ abs, std::format("patch CNAM#{} chunk", n) });
+					q.targets.push_back({ abs + 6, std::format("patch CNAM#{} payload", n) });
+					q.targets.push_back({ sub.offset - 6, std::format("patch CNAM#{} rel-chunk", n) });
+					q.targets.push_back({ sub.offset, std::format("patch CNAM#{} rel-payload", n) });
+					++n;
 				}
 			}
+			if (n >= 2) {
+				REX::INFO("[CNAM] {} record@{:#x} logEntries={} owner={}", q.label, a_rec.fileOffset, n,
+					form->GetDescriptionOwnerFile() ? form->GetDescriptionOwnerFile()->fileName : "(null)");
+				quests.push_back(std::move(q));
+			}
 		}, error);
+
+		std::unordered_set<std::uint32_t> wantedLocals;
+		for (const auto& q : quests) {
+			wantedLocals.insert(q.local);
+		}
+		std::optional<LogInfo> vanillaQuest;
+		const auto             sfPath = a_dataDir / "Starfield.esm";
+		(void)Plugin::ForEachRecord(sfPath, { Sig("QUST") }, [&](const Plugin::Record& a_rec) {
+			if ((a_rec.formID >> 24) != 0) {
+				return;
+			}
+			const auto local = a_rec.formID & 0xFFFFFF;
+			const bool isPatched = wantedLocals.contains(local);
+			if (!isPatched && vanillaQuest) {
+				return;
+			}
+			std::vector<std::pair<std::uint32_t, std::string>> t;
+			int n = 0;
+			for (const auto& sub : a_rec.subrecords) {
+				if (sub.sig == Sig("CNAM") && sub.data.size() == 4) {
+					std::uint32_t id;
+					std::memcpy(&id, sub.data.data(), 4);
+					const auto abs = static_cast<std::uint32_t>(a_rec.fileOffset + 24 + sub.offset - 6);
+					t.push_back({ id, std::format("master CNAM#{} id", n) });
+					t.push_back({ abs, std::format("master CNAM#{} chunk", n) });
+					t.push_back({ abs + 6, std::format("master CNAM#{} payload", n) });
+					++n;
+				}
+			}
+			if (isPatched) {
+				for (auto& q : quests) {
+					if (q.local == local) {
+						q.targets.insert(q.targets.end(), t.begin(), t.end());
+					}
+				}
+				return;
+			}
+			const auto form = RE::TESForm::LookupByID(local);
+			if (n >= 3 && form && form->GetDescriptionOwnerFile() && ToLower(form->GetDescriptionOwnerFile()->fileName) == "starfield.esm" && (a_rec.flags & Plugin::kFlagCompressed) == 0) {
+				REX::INFO("[CNAM] vanilla quest {:08X} record@{:#x} logEntries={}", local, a_rec.fileOffset, n);
+				vanillaQuest = LogInfo{ local, form, std::move(t), std::format("vanilla quest {:08X}", local) };
+			}
+		}, error);
+		if (vanillaQuest) {
+			quests.push_back(std::move(*vanillaQuest));
+		}
+
+		static const std::vector<Target> noText;
+		for (const auto& q : quests) {
+			Scanner scanner{ noText };
+			scanner.dwordTargets = q.targets;
+			scanner.Scan(reinterpret_cast<std::uintptr_t>(q.form), 0x400, 4, "quest");
+			REX::INFO("[CNAM] {}: {} hits (budget left {})", q.label, scanner.hits.size(), scanner.budget);
+			for (std::size_t i = 0; i < scanner.hits.size() && i < 80; ++i) {
+				REX::INFO("[CNAM]   {}", scanner.hits[i]);
+			}
+		}
 		REX::INFO("==== probe done ====");
 	}
 }

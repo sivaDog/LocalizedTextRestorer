@@ -34,7 +34,13 @@ namespace
 
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
-	SFSE::Init(a_sfse);
+	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 64 });
+
+	// Hooks and structure offsets were reverse-engineered on 1.16.244 only.
+	if (const auto runtime = a_sfse->RuntimeVersion(); runtime != SFSE::RUNTIME_SF_1_16_244) {
+		REX::WARN("Unsupported game version {}; LocalizedTextRestorer is disabled (built for 1.16.244)", runtime.string());
+		return true;
+	}
 
 	const auto ini = GetPluginIniPath();
 	g_settings = LTR::Settings::Load(ini);
