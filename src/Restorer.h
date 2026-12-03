@@ -6,6 +6,9 @@ namespace LTR
 	{
 		std::string                     languageOverride;  // empty = use the game's sLanguage:General
 		bool                            verbose{ false };
+		bool                            diagnostic{ false };
+		bool                            descriptions{ true };
+		bool                            objectives{ true };
 		std::unordered_set<std::uint32_t> recordTypes;
 
 		static Settings Load(const fs::path& a_iniPath);

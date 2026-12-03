@@ -127,7 +127,7 @@ namespace LTR::Plugin
 		return ReadHeaderImpl(file, a_out, end, a_error);
 	}
 
-	bool ForEachFull(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const FullCallback& a_callback, std::string& a_error)
+	bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback, std::string& a_error)
 	{
 		std::ifstream file(a_path, std::ios::binary);
 		if (!file) {
@@ -193,16 +193,27 @@ namespace LTR::Plugin
 					data = std::span<const char>(inflated.data(), destLen);
 				}
 
+				Record rec{ hdr.sig, hdr.formID, hdr.flags, pos, data, {} };
 				ForEachSubrecord(data, [&](std::uint32_t a_sub, std::span<const char> a_payload) {
-					if (a_sub == kFULL) {
-						a_callback(hdr.sig, hdr.formID, a_payload);
-						return false;  // first FULL only
-					}
+					rec.subrecords.push_back({ a_sub, static_cast<std::uint32_t>(a_payload.data() - data.data()), a_payload });
 					return true;
 				});
+				a_callback(rec);
 			}
 			pos = next;
 		}
 		return true;
+	}
+
+	bool ForEachFull(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const FullCallback& a_callback, std::string& a_error)
+	{
+		return ForEachRecord(a_path, a_types, [&](const Record& a_rec) {
+			for (const auto& sub : a_rec.subrecords) {
+				if (sub.sig == kFULL) {
+					a_callback(a_rec.sig, a_rec.formID, sub.data);
+					return;  // first FULL only
+				}
+			}
+		}, a_error);
 	}
 }

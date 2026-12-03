@@ -10,12 +10,19 @@ namespace LTR
 	public:
 		using Table = std::unordered_map<std::uint32_t, std::string>;
 
+		enum class Kind
+		{
+			kStrings,  // .strings   (names, quest objectives)
+			kDL,       // .dlstrings (descriptions, quest log entries, book text)
+			kIL        // .ilstrings (dialogue)
+		};
+
 		explicit StringTables(fs::path a_dataDir) :
 			_dataDir(std::move(a_dataDir))
 		{}
 
 		// Returns nullptr when the table cannot be found. Results (including misses) are cached.
-		const Table* Get(std::string_view a_plugin, std::string_view a_language);
+		const Table* Get(std::string_view a_plugin, std::string_view a_language, Kind a_kind = Kind::kStrings);
 
 	private:
 		std::optional<std::vector<char>> FindFile(const std::string& a_pluginBase, const std::string& a_fileName);

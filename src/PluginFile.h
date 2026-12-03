@@ -31,6 +31,26 @@ namespace LTR::Plugin
 	// a_full is the raw FULL payload: inline UTF-8 text (non-localized) or a 4-byte string ID (localized).
 	using FullCallback = std::function<void(std::uint32_t a_sig, std::uint32_t a_formID, std::span<const char> a_full)>;
 
+	struct Subrecord
+	{
+		std::uint32_t         sig;
+		std::uint32_t         offset;  // offset of the payload inside the (decompressed) record data
+		std::span<const char> data;
+	};
+
+	struct Record
+	{
+		std::uint32_t          sig;
+		std::uint32_t          formID;  // file-relative
+		std::uint32_t          flags;
+		std::uint64_t          fileOffset;  // offset of the record header in the file
+		std::span<const char>  data;        // decompressed record data
+		std::vector<Subrecord> subrecords;
+	};
+	using RecordCallback = std::function<void(const Record& a_record)>;
+
+	[[nodiscard]] bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback, std::string& a_error);
+
 	[[nodiscard]] bool ReadHeader(const fs::path& a_path, Header& a_out, std::string& a_error);
 
 	// Calls a_callback for every record whose signature is in a_types and that has a FULL subrecord.

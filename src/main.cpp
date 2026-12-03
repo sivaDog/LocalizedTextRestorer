@@ -1,3 +1,4 @@
+#include "Probe.h"
 #include "Restorer.h"
 
 namespace
@@ -19,6 +20,11 @@ namespace
 		if (a_msg && a_msg->type == SFSE::MessagingInterface::kPostDataLoad) {
 			try {
 				LTR::RestoreLocalizedNames(g_settings);
+				if (g_settings.diagnostic) {
+					std::wstring buf(1024, L' ');
+					buf.resize(REX::W32::GetModuleFileNameW(nullptr, buf.data(), static_cast<std::uint32_t>(buf.size())));
+					LTR::RunProbe(fs::path(buf).parent_path() / "Data");
+				}
 			} catch (const std::exception& e) {
 				REX::ERROR("Unhandled exception: {}", e.what());
 			}

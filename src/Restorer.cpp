@@ -134,36 +134,261 @@ namespace LTR
 			return (static_cast<std::uint32_t>(a_file->compileIndex) << 24) | (a_localID & 0xFFFFFF);
 		}
 
+		using Plugin::Sig;
+
+		// ---------------------------------------------------------------------------------------
+		// Text fields we know how to restore
+		// ---------------------------------------------------------------------------------------
+
+		enum class Field : std::uint8_t
+		{
+			kName,       // FULL           (.strings)   - TESFullName
+			kDesc,       // DESC           (.dlstrings) - TESDescription, read lazily from the owner file
+			kObjective,  // QUST NNAM      (.strings)   - quest objective display text
+			kLogEntry    // QUST CNAM      (.dlstrings) - not restored yet (diagnostic only)
+		};
+
+		constexpr std::string_view FieldName(Field a_field)
+		{
+			switch (a_field) {
+			case Field::kName:
+				return "FULL";
+			case Field::kDesc:
+				return "DESC";
+			case Field::kObjective:
+				return "NNAM";
+			default:
+				return "CNAM";
+			}
+		}
+
+		struct TextField
+		{
+			Field                 field;
+			std::uint32_t         index;        // objective index for NNAM, ordinal for CNAM, 0 otherwise
+			std::span<const char> data;         // inline text (non-localized) or 4-byte string ID (localized)
+			std::uint64_t         chunkOffset;  // absolute file offset of the subrecord header, 0 if compressed
+		};
+
+		std::vector<TextField> ExtractTexts(const Plugin::Record& a_rec, const std::unordered_set<std::uint32_t>& a_nameTypes)
+		{
+			std::vector<TextField> out;
+			const bool             compressed = (a_rec.flags & Plugin::kFlagCompressed) != 0;
+			const auto             chunk = [&](const Plugin::Subrecord& a_sub) -> std::uint64_t {
+                return compressed ? 0 : a_rec.fileOffset + 24 + a_sub.offset - 6;
+			};
+
+			bool haveName = false;
+			bool haveDesc = false;
+			if (a_rec.sig != Sig("QUST")) {
+				for (const auto& sub : a_rec.subrecords) {
+					if (sub.sig == Sig("FULL") && !haveName && a_nameTypes.contains(a_rec.sig)) {
+						out.push_back({ Field::kName, 0, sub.data, chunk(sub) });
+						haveName = true;
+					} else if (sub.sig == Sig("DESC") && !haveDesc) {
+						out.push_back({ Field::kDesc, 0, sub.data, chunk(sub) });
+						haveDesc = true;
+					}
+				}
+				return out;
+			}
+
+			std::optional<std::uint32_t> objective;
+			std::uint32_t                logIndex = 0;
+			for (const auto& sub : a_rec.subrecords) {
+				switch (sub.sig) {
+				case Sig("FULL"):
+					if (!haveName && a_nameTypes.contains(a_rec.sig)) {
+						out.push_back({ Field::kName, 0, sub.data, chunk(sub) });
+						haveName = true;
+					}
+					break;
+				case Sig("QOBJ"):
+					if (sub.data.size() >= 2) {
+						std::uint16_t idx;
+						std::memcpy(&idx, sub.data.data(), 2);
+						objective = idx;
+					}
+					break;
+				case Sig("ANAM"):
+				case Sig("ALST"):
+				case Sig("ALLS"):
+				case Sig("ALCS"):
+					objective.reset();  // alias section starts, no more objectives
+					break;
+				case Sig("NNAM"):
+					if (objective) {
+						out.push_back({ Field::kObjective, *objective, sub.data, chunk(sub) });
+					}
+					break;
+				case Sig("CNAM"):
+					out.push_back({ Field::kLogEntry, logIndex++, sub.data, chunk(sub) });
+					break;
+				default:
+					break;
+				}
+			}
+			return out;
+		}
+
+		// ---------------------------------------------------------------------------------------
+		// GetDescriptionOwnerFile() redirect
+		//
+		// Descriptions are not kept in memory. TESDescription stores the owner file's record offset
+		// and the absolute offset of the DESC chunk; the engine re-reads the chunk whenever the text
+		// is shown, from the file returned by TESForm::GetDescriptionOwnerFile() (vfunc 0x21).
+		// For a restored form we point those offsets at the master's record and make the virtual
+		// return the master file, so the engine resolves the master's .dlstrings entry itself.
+		// ---------------------------------------------------------------------------------------
+
+		constexpr std::size_t kGetDescriptionOwnerFile = 0x21;
+
+		using OwnerFn = RE::TESFile* (*)(const RE::TESForm*);
+
+		std::unordered_map<const RE::TESForm*, RE::TESFile*> g_descOwner;  // filled before any hook is written
+
+		struct VTableHook
+		{
+			std::uintptr_t vtable;
+			OwnerFn        original;
+		};
+		std::array<VTableHook, 128> g_hooks{};
+		std::atomic<std::size_t>    g_hookCount{ 0 };
+
+		RE::TESFile* GetDescriptionOwnerFileThunk(const RE::TESForm* a_this)
+		{
+			if (const auto it = g_descOwner.find(a_this); it != g_descOwner.end()) {
+				return it->second;
+			}
+			const auto vtable = *reinterpret_cast<const std::uintptr_t*>(a_this);
+			const auto count = g_hookCount.load(std::memory_order_acquire);
+			for (std::size_t i = 0; i < count; ++i) {
+				if (g_hooks[i].vtable == vtable) {
+					return g_hooks[i].original(a_this);
+				}
+			}
+			return nullptr;  // unreachable: only hooked vtables call this thunk
+		}
+
+		bool InstallOwnerHook(const RE::TESForm* a_form)
+		{
+			const auto vtable = *reinterpret_cast<const std::uintptr_t*>(a_form);
+			const auto count = g_hookCount.load(std::memory_order_acquire);
+			for (std::size_t i = 0; i < count; ++i) {
+				if (g_hooks[i].vtable == vtable) {
+					return true;
+				}
+			}
+			if (count >= g_hooks.size()) {
+				return false;
+			}
+			const auto slot = vtable + sizeof(void*) * kGetDescriptionOwnerFile;
+			g_hooks[count] = { vtable, *reinterpret_cast<OwnerFn*>(slot) };
+			g_hookCount.store(count + 1, std::memory_order_release);
+			REL::WriteSafeData(slot, reinterpret_cast<std::uintptr_t>(&GetDescriptionOwnerFileThunk));
+			REX::INFO("Hooked GetDescriptionOwnerFile in vtable {:#x}", vtable);
+			return true;
+		}
+
+		// ---------------------------------------------------------------------------------------
+		// Quest objectives
+		//
+		// Observed layout (1.16.244): TESQuest+0x148 is a BSTArray<BGSQuestObjective*>
+		// (uint32 size, uint32 capacity, pointer data); BGSQuestObjective+0x0 is the display text
+		// (BGSLocalizedString).
+		// ---------------------------------------------------------------------------------------
+
+		constexpr std::size_t kQuestObjectivesOffset = 0x148;
+
+		bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_size) noexcept
+		{
+			__try {
+				std::memcpy(a_dst, a_src, a_size);
+				return true;
+			} __except (1) {
+				return false;
+			}
+		}
+
+		std::vector<RE::BGSLocalizedString*> GetObjectiveTexts(RE::TESForm* a_quest)
+		{
+			std::vector<RE::BGSLocalizedString*> out;
+			struct
+			{
+				std::uint32_t size;
+				std::uint32_t capacity;
+				void**        data;
+			} array{};
+			if (!SafeCopy(&array, reinterpret_cast<const std::byte*>(a_quest) + kQuestObjectivesOffset, sizeof(array)) ||
+				array.size == 0 || array.size > 1024 || array.capacity < array.size || !array.data) {
+				return out;
+			}
+			std::vector<void*> objectives(array.size);
+			if (!SafeCopy(objectives.data(), array.data, array.size * sizeof(void*))) {
+				return out;
+			}
+			for (const auto obj : objectives) {
+				void* entry = nullptr;
+				if (obj && SafeCopy(&entry, obj, sizeof(entry))) {
+					out.push_back(static_cast<RE::BGSLocalizedString*>(obj));
+				}
+			}
+			return out;
+		}
+
+		// ---------------------------------------------------------------------------------------
+
 		struct NonLocalizedPlugin
 		{
 			std::string              name;
+			RE::TESFile*             file;
 			std::vector<std::string> mastersLower;
+		};
+
+		struct PatchText
+		{
+			Field         field;
+			std::uint32_t index;
+			std::string   text;
+			std::uint64_t chunkOffset;
 		};
 
 		struct Override
 		{
-			std::size_t   plugin;  // index into NonLocalizedPlugin list
-			std::uint32_t sig;
-			std::uint32_t localID;
-			std::string   owner;  // lower-case file name that owns the form
-			std::string   text;   // inline FULL text in the non-localized plugin
+			std::size_t            plugin;  // index into NonLocalizedPlugin list
+			std::uint32_t          sig;
+			std::uint32_t          localID;
+			std::string            owner;  // lower-case file name that owns the form
+			std::vector<PatchText> texts;
 		};
 
-		struct Provider
+		struct MasterText
 		{
-			std::string   file;  // lower-case localized plugin that has the record
+			Field         field;
+			std::uint32_t index;
 			std::uint32_t stringID;
+			std::uint64_t chunkOffset;
+		};
+
+		struct MasterRecord
+		{
+			std::string             file;  // lower-case localized plugin that has the record
+			std::uint64_t           recordOffset;
+			std::vector<MasterText> texts;
 		};
 
 		struct Stats
 		{
-			std::size_t overrides{ 0 };
+			std::size_t texts{ 0 };
 			std::size_t noSource{ 0 };
 			std::size_t changed{ 0 };
 			std::size_t notWinner{ 0 };
 			std::size_t noForm{ 0 };
 			std::size_t missingTranslation{ 0 };
-			std::size_t replaced{ 0 };
+			std::size_t compressed{ 0 };
+			std::size_t names{ 0 };
+			std::size_t descriptions{ 0 };
+			std::size_t objectives{ 0 };
 		};
 	}
 
@@ -177,6 +402,9 @@ namespace LTR
 		s.languageOverride = ToLower(buf);
 
 		s.verbose = REX::W32::GetPrivateProfileIntA("General", "VerboseLog", 0, ini.c_str()) != 0;
+		s.diagnostic = REX::W32::GetPrivateProfileIntA("General", "DiagnosticMode", 0, ini.c_str()) != 0;
+		s.descriptions = REX::W32::GetPrivateProfileIntA("General", "RestoreDescriptions", 1, ini.c_str()) != 0;
+		s.objectives = REX::W32::GetPrivateProfileIntA("General", "RestoreQuestObjectives", 1, ini.c_str()) != 0;
 
 		REX::W32::GetPrivateProfileStringA("General", "RecordTypes", "", buf, sizeof(buf), ini.c_str());
 		s.recordTypes = ParseTypes(buf[0] ? std::string_view(buf) : kDefaultTypes);
@@ -206,7 +434,6 @@ namespace LTR
 			return;
 		}
 
-
 		// Loaded plugins, by lower-case file name.
 		std::map<std::string, RE::TESFile*> loaded;
 		std::vector<RE::TESFile*>           loadOrder;
@@ -220,19 +447,36 @@ namespace LTR
 		}
 		REX::INFO("{} plugins loaded", loadOrder.size());
 
-		// Pass 1: collect FULL overrides from non-localized plugins.
-		std::vector<NonLocalizedPlugin>                                    plugins;
-		std::vector<Override>                                              overrides;
-		std::map<std::string, std::unordered_set<std::uint32_t>>          needed;  // owner -> local IDs
-		std::set<std::string>                                              sourceFiles;
+		// Record types to read: everything with a restorable name, plus types that carry descriptions / quest texts.
+		auto scanTypes = a_settings.recordTypes;
+		scanTypes.insert(Sig("QUST"));
+
+		const auto wanted = [&](const PatchText& a_text) {
+			switch (a_text.field) {
+			case Field::kName:
+				return true;
+			case Field::kDesc:
+				return a_settings.descriptions;
+			case Field::kObjective:
+				return a_settings.objectives;
+			default:
+				return false;
+			}
+		};
+
+		// Pass 1: collect text overrides from non-localized plugins.
+		std::vector<NonLocalizedPlugin>                          plugins;
+		std::vector<Override>                                    overrides;
+		std::map<std::string, std::unordered_set<std::uint32_t>> needed;  // owner -> local IDs
+		std::set<std::string>                                    sourceFiles;
 
 		for (const auto file : loadOrder) {
 			if (file->fileFlags.any(RE::TESFile::Flags::kLocalized)) {
 				continue;
 			}
-			const auto        path = dataDir / file->fileName;
-			Plugin::Header    header;
-			std::string       error;
+			const auto     path = dataDir / file->fileName;
+			Plugin::Header header;
+			std::string    error;
 			if (!Plugin::ReadHeader(path, header, error)) {
 				REX::WARN("{}: {}", file->fileName, error);
 				continue;
@@ -241,43 +485,47 @@ namespace LTR
 				continue;
 			}
 
-			NonLocalizedPlugin plugin{ file->fileName, {} };
+			NonLocalizedPlugin plugin{ file->fileName, file, {} };
 			for (const auto& m : header.masters) {
 				plugin.mastersLower.push_back(ToLower(m));
 			}
 			const auto index = plugins.size();
 			const auto before = overrides.size();
 
-			const bool ok = Plugin::ForEachFull(path, a_settings.recordTypes, [&](std::uint32_t a_sig, std::uint32_t a_formID, std::span<const char> a_full) {
-				const auto masterIndex = a_formID >> 24;
+			const bool ok = Plugin::ForEachRecord(path, scanTypes, [&](const Plugin::Record& a_rec) {
+				const auto masterIndex = a_rec.formID >> 24;
 				if (masterIndex >= plugin.mastersLower.size()) {
 					return;  // new record, not an override
 				}
-				const auto text = TrimNul(a_full);
-				if (text.empty()) {
-					return;
+				Override o{ index, a_rec.sig, a_rec.formID & 0xFFFFFF, plugin.mastersLower[masterIndex], {} };
+				for (const auto& t : ExtractTexts(a_rec, a_settings.recordTypes)) {
+					PatchText pt{ t.field, t.index, std::string(TrimNul(t.data)), t.chunkOffset };
+					if (!pt.text.empty() && wanted(pt)) {
+						o.texts.push_back(std::move(pt));
+					}
 				}
-				Override o{ index, a_sig, a_formID & 0xFFFFFF, plugin.mastersLower[masterIndex], std::string(text) };
-				needed[o.owner].insert(o.localID);
-				overrides.push_back(std::move(o));
+				if (!o.texts.empty()) {
+					needed[o.owner].insert(o.localID);
+					overrides.push_back(std::move(o));
+				}
 			}, error);
 			if (!ok) {
 				REX::WARN("{}: {}", file->fileName, error);
 			}
 			if (overrides.size() != before) {
-				REX::INFO("{}: non-localized, {} FULL overrides of master records", file->fileName, overrides.size() - before);
+				REX::INFO("{}: non-localized, {} overridden master records with text", file->fileName, overrides.size() - before);
 				sourceFiles.insert(plugin.mastersLower.begin(), plugin.mastersLower.end());
 				plugins.push_back(std::move(plugin));
 			}
 		}
 
 		if (overrides.empty()) {
-			REX::INFO("No non-localized plugin overrides any FULL text. Done.");
+			REX::INFO("No non-localized plugin overrides any text. Done.");
 			return;
 		}
 
-		// Pass 2: read the localized masters and find each overridden record's string ID.
-		std::map<std::string, std::unordered_map<std::uint32_t, std::vector<Provider>>> providers;  // owner -> local ID -> providers
+		// Pass 2: read the localized masters and find each overridden record's string IDs.
+		std::map<std::string, std::unordered_map<std::uint32_t, std::vector<MasterRecord>>> providers;  // owner -> local ID -> records
 		for (const auto& source : sourceFiles) {
 			const auto it = loaded.find(source);
 			if (it == loaded.end()) {
@@ -298,20 +546,23 @@ namespace LTR
 				masters.push_back(ToLower(m));
 			}
 			const auto t0 = std::chrono::steady_clock::now();
-			const bool ok = Plugin::ForEachFull(path, a_settings.recordTypes, [&](std::uint32_t, std::uint32_t a_formID, std::span<const char> a_full) {
-				if (a_full.size() != 4) {
-					return;
-				}
-				const auto  masterIndex = a_formID >> 24;
+			const bool ok = Plugin::ForEachRecord(path, scanTypes, [&](const Plugin::Record& a_rec) {
+				const auto  masterIndex = a_rec.formID >> 24;
 				const auto& owner = masterIndex < masters.size() ? masters[masterIndex] : source;
-				const auto  localID = a_formID & 0xFFFFFF;
+				const auto  localID = a_rec.formID & 0xFFFFFF;
 				const auto  n = needed.find(owner);
 				if (n == needed.end() || !n->second.contains(localID)) {
 					return;
 				}
-				std::uint32_t id;
-				std::memcpy(&id, a_full.data(), 4);
-				providers[owner][localID].push_back({ source, id });
+				MasterRecord mr{ source, a_rec.fileOffset, {} };
+				for (const auto& t : ExtractTexts(a_rec, a_settings.recordTypes)) {
+					if (t.data.size() == 4) {
+						std::uint32_t id;
+						std::memcpy(&id, t.data.data(), 4);
+						mr.texts.push_back({ t.field, t.index, id, t.chunkOffset });
+					}
+				}
+				providers[owner][localID].push_back(std::move(mr));
 			}, error);
 			if (!ok) {
 				REX::WARN("{}: {}", it->second->fileName, error);
@@ -320,91 +571,178 @@ namespace LTR
 		}
 
 		// Pass 3: compare and replace.
-		StringTables          tables(dataDir);
-		std::vector<Stats>    stats(plugins.size());
+		StringTables       tables(dataDir);
+		std::vector<Stats> stats(plugins.size());
+
+		const auto lookup = [&](const std::string& a_file, std::string_view a_lang, Field a_field, std::uint32_t a_id) -> const std::string* {
+			const auto kind = (a_field == Field::kDesc || a_field == Field::kLogEntry) ? StringTables::Kind::kDL : StringTables::Kind::kStrings;
+			const auto table = tables.Get(a_file, a_lang, kind);
+			if (!table) {
+				return nullptr;
+			}
+			const auto it = table->find(a_id);
+			return it != table->end() ? &it->second : nullptr;
+		};
+
+		std::vector<std::pair<RE::TESForm*, RE::TESFile*>> descRedirects;
+
 		for (const auto& o : overrides) {
 			auto&       st = stats[o.plugin];
 			const auto& plugin = plugins[o.plugin];
-			++st.overrides;
 
-			// Pick the last localized master of this plugin (in its master order) that has the record.
-			const Provider* provider = nullptr;
+			// The last localized master of this plugin (in its master order) that has the record.
+			const MasterRecord* master = nullptr;
 			if (const auto p = providers.find(o.owner); p != providers.end()) {
 				if (const auto l = p->second.find(o.localID); l != p->second.end()) {
-					for (auto m = plugin.mastersLower.rbegin(); m != plugin.mastersLower.rend() && !provider; ++m) {
+					for (auto m = plugin.mastersLower.rbegin(); m != plugin.mastersLower.rend() && !master; ++m) {
 						for (const auto& candidate : l->second) {
 							if (candidate.file == *m) {
-								provider = &candidate;
+								master = &candidate;
 								break;
 							}
 						}
 					}
 				}
 			}
-			if (!provider) {
-				++st.noSource;
-				continue;
-			}
-
-			const auto english = tables.Get(provider->file, "en");
-			if (!english) {
-				++st.noSource;
-				continue;
-			}
-			const auto en = english->find(provider->stringID);
-			if (en == english->end() || en->second != o.text) {
-				++st.changed;
-				if (a_settings.verbose) {
-					REX::INFO("  keep  {} {}:{:06X} \"{}\" (text differs from master)", Plugin::SigToString(o.sig), o.owner, o.localID, o.text);
-				}
-				continue;
-			}
-
-			const std::string* translation = nullptr;
-			if (const auto localized = tables.Get(provider->file, language)) {
-				if (const auto tr = localized->find(provider->stringID); tr != localized->end() && !tr->second.empty()) {
-					translation = &tr->second;
-				}
-			}
-			if (!translation) {
-				++st.missingTranslation;
-				continue;
-			}
 
 			const auto ownerFile = loaded.find(o.owner);
 			const auto formID = ownerFile != loaded.end() ? ToRuntimeFormID(ownerFile->second, o.localID) : std::nullopt;
 			const auto form = formID ? RE::TESForm::LookupByID(*formID) : nullptr;
-			const auto fullName = form ? starfield_cast<RE::TESFullName*>(form) : nullptr;
-			if (!fullName) {
-				++st.noForm;
-				if (a_settings.verbose) {
-					REX::INFO("  skip  {} {}:{:06X} (form or TESFullName not found)", Plugin::SigToString(o.sig), o.owner, o.localID);
+
+			// Objectives are matched by text: identical English objectives share one translation.
+			std::unordered_map<std::string, std::string> objectiveMap;
+
+			for (const auto& pt : o.texts) {
+				++st.texts;
+				const MasterText* mt = nullptr;
+				if (master) {
+					for (const auto& t : master->texts) {
+						if (t.field == pt.field && t.index == pt.index) {
+							mt = &t;
+							break;
+						}
+					}
 				}
-				continue;
+				if (!mt) {
+					++st.noSource;
+					continue;
+				}
+
+				const auto en = lookup(master->file, "en", pt.field, mt->stringID);
+				if (!en || *en != pt.text) {
+					++st.changed;
+					if (a_settings.verbose) {
+						REX::INFO("  keep  {} {} {}:{:06X} \"{}\" (text differs from master)", Plugin::SigToString(o.sig), FieldName(pt.field), o.owner, o.localID, pt.text);
+					}
+					continue;
+				}
+				const auto tr = lookup(master->file, language, pt.field, mt->stringID);
+				if (!tr || tr->empty()) {
+					++st.missingTranslation;
+					continue;
+				}
+				if (!form) {
+					++st.noForm;
+					continue;
+				}
+
+				switch (pt.field) {
+				case Field::kName:
+					{
+						const auto fullName = starfield_cast<RE::TESFullName*>(form);
+						if (!fullName) {
+							++st.noForm;
+							if (a_settings.verbose) {
+								REX::INFO("  skip  {} FULL {:08X} (no TESFullName)", Plugin::SigToString(o.sig), *formID);
+							}
+							break;
+						}
+						// Only touch the form if this plugin's text is still what the game shows.
+						if (StripIdPrefix(static_cast<std::string_view>(fullName->fullName)) != pt.text) {
+							++st.notWinner;
+							break;
+						}
+						fullName->fullName = std::string_view(*tr);
+						++st.names;
+						if (a_settings.verbose) {
+							REX::INFO("  fix   {} FULL {:08X} \"{}\" -> \"{}\"", Plugin::SigToString(o.sig), *formID, pt.text, *tr);
+						}
+						break;
+					}
+				case Field::kDesc:
+					{
+						const auto desc = starfield_cast<RE::TESDescription*>(form);
+						if (!desc) {
+							++st.noForm;
+							break;
+						}
+						if (pt.chunkOffset == 0 || mt->chunkOffset == 0 || master->recordOffset > 0xFFFFFFFF || mt->chunkOffset > 0xFFFFFFFF) {
+							++st.compressed;
+							break;
+						}
+						// Winner check: the engine currently reads this plugin's DESC chunk.
+						if (form->GetDescriptionOwnerFile() != plugin.file || desc->chunkOffset != pt.chunkOffset) {
+							++st.notWinner;
+							break;
+						}
+						const auto masterFile = loaded.find(master->file);
+						if (masterFile == loaded.end()) {
+							++st.noSource;
+							break;
+						}
+						desc->fileOffset = static_cast<std::uint32_t>(master->recordOffset);
+						desc->chunkOffset = static_cast<std::uint32_t>(mt->chunkOffset);
+						desc->descriptionText.id = mt->stringID;
+						descRedirects.emplace_back(form, masterFile->second);
+						++st.descriptions;
+						if (a_settings.verbose) {
+							REX::INFO("  fix   {} DESC {:08X} -> {} id {:#x} \"{:.60}\"", Plugin::SigToString(o.sig), *formID, master->file, mt->stringID, *tr);
+						}
+						break;
+					}
+				case Field::kObjective:
+					objectiveMap.emplace(pt.text, *tr);
+					break;
+				default:
+					break;
+				}
 			}
 
-			// Only touch the form if this plugin's text is still what the game shows,
-			// i.e. no later plugin replaced it with something else.
-			const std::string_view current = StripIdPrefix(static_cast<std::string_view>(fullName->fullName));
-			if (current != o.text) {
-				++st.notWinner;
-				continue;
-			}
-
-			fullName->fullName = std::string_view(*translation);
-			++st.replaced;
-			if (a_settings.verbose) {
-				REX::INFO("  fix   {} {:08X} \"{}\" -> \"{}\"", Plugin::SigToString(o.sig), *formID, o.text, *translation);
+			if (!objectiveMap.empty() && form) {
+				for (const auto text : GetObjectiveTexts(form)) {
+					const auto current = std::string(StripIdPrefix(static_cast<std::string_view>(*text)));
+					if (const auto it = objectiveMap.find(current); it != objectiveMap.end()) {
+						*text = std::string_view(it->second);
+						++st.objectives;
+						if (a_settings.verbose) {
+							REX::INFO("  fix   QUST NNAM {:08X} \"{}\" -> \"{}\"", *formID, current, it->second);
+						}
+					}
+				}
 			}
 		}
 
-		std::size_t total = 0;
+		// Install the description redirects: fill the lookup table first, then patch the vtables.
+		for (const auto& [form, file] : descRedirects) {
+			g_descOwner[form] = file;
+		}
+		for (const auto& [form, file] : descRedirects) {
+			if (!InstallOwnerHook(form)) {
+				REX::WARN("Too many vtables to hook; some descriptions stay in English");
+				break;
+			}
+		}
+
+		Stats total;
 		for (std::size_t i = 0; i < plugins.size(); ++i) {
 			const auto& st = stats[i];
-			total += st.replaced;
-			REX::INFO("{}: {} overrides | {} restored | {} intentionally changed | {} overridden by a later plugin | {} no localized source | {} no translation | {} form not found",
-				plugins[i].name, st.overrides, st.replaced, st.changed, st.notWinner, st.noSource, st.missingTranslation, st.noForm);
+			total.names += st.names;
+			total.descriptions += st.descriptions;
+			total.objectives += st.objectives;
+			REX::INFO("{}: {} texts | restored {} names, {} descriptions, {} objectives | {} intentionally changed | {} overridden later | {} no localized source | {} no translation | {} form missing | {} compressed",
+				plugins[i].name, st.texts, st.names, st.descriptions, st.objectives, st.changed, st.notWinner, st.noSource, st.missingTranslation, st.noForm, st.compressed);
 		}
-		REX::INFO("Restored {} names in {} ms", total, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+		REX::INFO("Restored {} names, {} descriptions, {} quest objectives in {} ms", total.names, total.descriptions, total.objectives,
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
 	}
 }

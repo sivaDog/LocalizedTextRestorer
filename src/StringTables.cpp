@@ -6,7 +6,7 @@ namespace LTR
 {
 	namespace
 	{
-		bool ParseStrings(const std::vector<char>& a_buf, StringTables::Table& a_out)
+		bool ParseStrings(const std::vector<char>& a_buf, bool a_lengthPrefixed, StringTables::Table& a_out)
 		{
 			if (a_buf.size() < 8) {
 				return false;
@@ -27,21 +27,33 @@ namespace LTR
 				if (start >= a_buf.size()) {
 					continue;
 				}
-				const char* begin = a_buf.data() + start;
-				const auto  len = ::strnlen(begin, a_buf.size() - start);
-				a_out.emplace(id, std::string(begin, len));
+				if (a_lengthPrefixed) {
+					// .dlstrings / .ilstrings: uint32 length (including the terminating NUL) + data
+					if (start + 4 > a_buf.size()) {
+						continue;
+					}
+					std::uint32_t len;
+					std::memcpy(&len, a_buf.data() + start, 4);
+					const char* begin = a_buf.data() + start + 4;
+					const auto  avail = a_buf.size() - start - 4;
+					a_out.emplace(id, std::string(begin, ::strnlen(begin, std::min<std::size_t>(len, avail))));
+				} else {
+					const char* begin = a_buf.data() + start;
+					const auto  len = ::strnlen(begin, a_buf.size() - start);
+					a_out.emplace(id, std::string(begin, len));
+				}
 			}
 			return true;
 		}
 	}
 
-	const StringTables::Table* StringTables::Get(std::string_view a_plugin, std::string_view a_language)
+	const StringTables::Table* StringTables::Get(std::string_view a_plugin, std::string_view a_language, Kind a_kind)
 	{
 		auto base = ToLower(a_plugin);
 		if (const auto dot = base.rfind('.'); dot != std::string::npos) {
 			base.resize(dot);
 		}
-		const auto fileName = std::format("{}_{}.strings", base, ToLower(a_language));
+		const auto fileName = std::format("{}_{}.{}", base, ToLower(a_language), a_kind == Kind::kDL ? "dlstrings" : a_kind == Kind::kIL ? "ilstrings" : "strings");
 
 		if (const auto it = _cache.find(fileName); it != _cache.end()) {
 			return it->second ? &*it->second : nullptr;
@@ -50,7 +62,7 @@ namespace LTR
 		auto& slot = _cache[fileName];
 		if (auto buf = FindFile(base, fileName)) {
 			Table table;
-			if (ParseStrings(*buf, table)) {
+			if (ParseStrings(*buf, a_kind != Kind::kStrings, table)) {
 				REX::INFO("Loaded {} ({} strings)", fileName, table.size());
 				slot = std::move(table);
 				return &*slot;
