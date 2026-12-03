@@ -10,6 +10,7 @@ namespace LTR
 		bool                            descriptions{ true };
 		bool                            objectives{ true };
 		bool                            logEntries{ true };
+		bool                            useCache{ true };
 		std::unordered_set<std::uint32_t> recordTypes;
 
 		static Settings Load(const fs::path& a_iniPath);
