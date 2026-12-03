@@ -30,7 +30,7 @@ Install with a mod manager, or copy `SFSE\Plugins\` into `Starfield\Data\`.
 Visual Studio 2022 (C++ workload) and [xmake](https://xmake.io) 3.0+.
 
 ```bat
-git clone --recurse-submodules <this repository>
+git clone --recurse-submodules https://github.com/sivaDog/LocalizedTextRestorer
 cd LocalizedTextRestorer
 xmake build
 ```

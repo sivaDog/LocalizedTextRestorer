@@ -9,6 +9,6 @@ I wrote a small SFSE plugin, **Localized Text Restorer**, that fixes this at run
 - Covers names (FULL), descriptions (DESC), quest objectives (NNAM) and quest log entries (CNAM). With USFP 1.1.0 in Japanese that is 476 strings; 17 strings USFP intentionally changed stay English.
 - Nothing is written to plugins or saves. On runtimes other than 1.16.244 it does nothing.
 
-It is MIT-licensed. You are welcome to recommend it, bundle it, fork it or fold the idea into your own tooling. Source and RE notes: <repository link>
+It is MIT-licensed. You are welcome to recommend it, bundle it, fork it or fold the idea into your own tooling. Source and RE notes: https://github.com/sivaDog/LocalizedTextRestorer
 
 Feedback is very welcome, especially if you would prefer it to behave differently for USFP.
