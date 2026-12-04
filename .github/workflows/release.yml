@@ -1,0 +1,74 @@
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+          actions-cache-folder: .xmake-cache
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path xmake.lua -Pattern 'set_version\("([^"]+)"\)').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            Write-Error "Tag $env:GITHUB_REF_NAME does not match xmake.lua version $v"
+            exit 1
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/.xmake/packages
+          key: xmake-packages-${{ hashFiles('xmake.lua', 'lib/commonlibsf/xmake.lua') }}
+
+      - name: Build
+        run: |
+          xmake config -y -m releasedbg
+          xmake build -y
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $zip = "LocalizedTextRestorer-${{ steps.version.outputs.version }}.zip"
+          New-Item -ItemType Directory -Force pkg/SFSE/Plugins | Out-Null
+          Copy-Item build/windows/x64/releasedbg/LocalizedTextRestorer.dll pkg/SFSE/Plugins/
+          Copy-Item res/LocalizedTextRestorer.ini pkg/SFSE/Plugins/
+          Push-Location pkg
+          7z a -tzip "../$zip" SFSE
+          Pop-Location
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.zip }}
+          path: ${{ steps.package.outputs.zip }}
+
+      - name: Create release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $notes = @"
+          Restores names, descriptions, quest objectives and quest log entries.
+
+          Requires Starfield 1.16.244, SFSE 0.2.21+ and Address Library for SFSE Plugins. Install the zip with a mod manager.
+          "@
+          gh release create $env:GITHUB_REF_NAME "${{ steps.package.outputs.zip }}" --title $env:GITHUB_REF_NAME --notes $notes
