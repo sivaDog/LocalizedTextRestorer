@@ -19,7 +19,7 @@ add_requires("zlib v1.3.1")
 target("LocalizedTextRestorer")
     add_rules("commonlibsf.plugin", {
         name = "LocalizedTextRestorer",
-        author = "LocalizedTextRestorer contributors",
+        author = "Firewooddoge",
         description = "Restores the game's own localized strings that non-localized plugins override with unchanged English text"
     })
 

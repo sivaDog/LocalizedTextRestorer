@@ -17,7 +17,7 @@ Nothing is written to plugins or saves.
 
 ## Requirements
 
-- Starfield 1.16.244 (Steam). On other versions the plugin does nothing.
+- Starfield (Steam), tested on 1.16.244. Newer versions need matching SFSE and Address Library updates; each feature checks itself at start-up and turns off (with a log line) if the game changed in a way it does not expect.
 - [SFSE](https://sfse.silverlock.org/) 0.2.21+
 - [Address Library for SFSE Plugins](https://www.nexusmods.com/starfield/mods/3256)
 

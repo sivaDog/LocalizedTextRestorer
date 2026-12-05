@@ -9,11 +9,10 @@ namespace LTR::Plugin
 		constexpr std::uint32_t kGRUP = Sig("GRUP");
 		constexpr std::uint32_t kTES4 = Sig("TES4");
 		constexpr std::uint32_t kMAST = Sig("MAST");
-		constexpr std::uint32_t kFULL = Sig("FULL");
 		constexpr std::uint32_t kXXXX = Sig("XXXX");
 
 		// Group types whose contents are placed references, navmeshes, dialogue infos etc.
-		// None of them carry FULL names we care about, and skipping them saves a lot of I/O.
+		// None of them carry texts we restore yet, and skipping them saves a lot of I/O.
 		constexpr bool IsSkippedChildGroup(std::int32_t a_type) noexcept
 		{
 			return a_type >= 6 && a_type <= 10;
@@ -203,17 +202,5 @@ namespace LTR::Plugin
 			pos = next;
 		}
 		return true;
-	}
-
-	bool ForEachFull(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const FullCallback& a_callback, std::string& a_error)
-	{
-		return ForEachRecord(a_path, a_types, [&](const Record& a_rec) {
-			for (const auto& sub : a_rec.subrecords) {
-				if (sub.sig == kFULL) {
-					a_callback(a_rec.sig, a_rec.formID, sub.data);
-					return;  // first FULL only
-				}
-			}
-		}, a_error);
 	}
 }

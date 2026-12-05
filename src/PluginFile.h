@@ -2,7 +2,7 @@
 
 // Minimal, read-only parser for Starfield plugin files (.esm/.esp/.esl).
 // It reads straight from disk and only decodes what LocalizedTextRestorer needs:
-// the TES4 header (flags + master list) and the first FULL subrecord of selected record types.
+// the TES4 header (flags + master list) and the subrecords of selected record types.
 
 namespace LTR::Plugin
 {
@@ -26,10 +26,15 @@ namespace LTR::Plugin
 		std::vector<std::string> masters;
 
 		[[nodiscard]] bool IsLocalized() const noexcept { return (flags & kFlagLocalized) != 0; }
+		[[nodiscard]] std::vector<std::string> MastersLower() const
+		{
+			std::vector<std::string> out;
+			for (const auto& m : masters) {
+				out.push_back(ToLower(m));
+			}
+			return out;
+		}
 	};
-
-	// a_full is the raw FULL payload: inline UTF-8 text (non-localized) or a 4-byte string ID (localized).
-	using FullCallback = std::function<void(std::uint32_t a_sig, std::uint32_t a_formID, std::span<const char> a_full)>;
 
 	struct Subrecord
 	{
@@ -52,7 +57,4 @@ namespace LTR::Plugin
 	[[nodiscard]] bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback, std::string& a_error);
 
 	[[nodiscard]] bool ReadHeader(const fs::path& a_path, Header& a_out, std::string& a_error);
-
-	// Calls a_callback for every record whose signature is in a_types and that has a FULL subrecord.
-	[[nodiscard]] bool ForEachFull(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const FullCallback& a_callback, std::string& a_error);
 }
