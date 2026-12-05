@@ -340,6 +340,60 @@ namespace LTR
 			}
 		}
 
+		// ---------------------------------------------------------------------------------------
+		// Names kept outside the form object (BSComponentDB2), e.g. planets (PNDT).
+		// ID 47393 looks up a form component, first on the form, then in BSComponentDB2 by form ID:
+		// (form, out {component, db handle}, nullptr, component type name). ID 37938 releases the handle.
+		// The type name is taken from a real TESFullName so it is the engine's own string.
+		// ---------------------------------------------------------------------------------------
+
+		using ComponentLookup = void** (*)(const RE::TESForm*, void**, const void*, const RE::BSFixedString*);
+		using HandleRelease = void (*)(void**);
+
+		RE::BaseFormComponent* SafeLookupComponent(ComponentLookup a_fn, HandleRelease a_release, const RE::TESForm* a_form, const RE::BSFixedString* a_type) noexcept
+		{
+			__try {
+				void* out[2]{};
+				a_fn(a_form, out, nullptr, a_type);
+				const auto component = static_cast<RE::BaseFormComponent*>(out[0]);
+				a_release(&out[1]);
+				return component;
+			} __except (1) {
+				return nullptr;
+			}
+		}
+
+		RE::TESFullName* GetFullName(RE::TESForm* a_form)
+		{
+			if (const auto fullName = starfield_cast<RE::TESFullName*>(a_form)) {
+				return fullName;
+			}
+			static const RE::BSFixedString* type = []() -> const RE::BSFixedString* {
+				const auto player = RE::TESForm::LookupByID(0x7);
+				const auto fullName = player ? starfield_cast<RE::TESFullName*>(player) : nullptr;
+				return fullName ? &fullName->GetFormComponentType() : nullptr;
+			}();
+			if (!type) {
+				return nullptr;
+			}
+			static const auto lookup = reinterpret_cast<ComponentLookup>(REL::ID(47393).address());
+			static const auto release = reinterpret_cast<HandleRelease>(REL::ID(37938).address());
+			const auto        component = SafeLookupComponent(lookup, release, a_form, type);
+			if (!component) {
+				REX::INFO("Form {:08X}: no name component found", a_form->GetFormID());
+			}
+			if (!component) {
+				return nullptr;
+			}
+			static const auto vtable = REL::ID(RE::VTABLE::TESFullName[0]).address();
+			if (*reinterpret_cast<const std::uintptr_t*>(component) != vtable) {
+				REX::WARN("Form {:08X}: name component has unexpected vtable {:#x}", a_form->GetFormID(),
+					*reinterpret_cast<const std::uintptr_t*>(component) - REX::FModule::GetExecutingModule().GetBaseAddress());
+				return nullptr;
+			}
+			return static_cast<RE::TESFullName*>(component);
+		}
+
 		std::vector<RE::BGSLocalizedString*> GetObjectiveTexts(RE::TESForm* a_quest)
 		{
 			std::vector<RE::BGSLocalizedString*> out;
@@ -981,13 +1035,16 @@ namespace LTR
 				}
 				if (!form) {
 					++st.noForm;
+					if (a_settings.verbose) {
+						REX::INFO("  skip  {} {} {}:{:06X} (form not found)", Plugin::SigToString(o.sig), FieldName(pt.field), o.owner, o.localID);
+					}
 					continue;
 				}
 
 				switch (pt.field) {
 				case Field::kName:
 					{
-						const auto fullName = starfield_cast<RE::TESFullName*>(form);
+						const auto fullName = GetFullName(form);
 						if (!fullName) {
 							++st.noForm;
 							if (a_settings.verbose) {
