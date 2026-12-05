@@ -153,6 +153,191 @@ namespace LTR::Engine
 		return slot == Game::kTESFormGetDescriptionOwnerFile.address();
 	}
 
+	namespace
+	{
+		constexpr std::size_t kIdPrefixLength = 13;  // "<ID=XXXXXXXX>"
+
+		bool IsPlausiblePointer(std::uintptr_t a_value) noexcept
+		{
+			return a_value >= 0x10000 && a_value < 0x00007FFFFFFFFFFF;
+		}
+
+		void AddRegion(std::vector<void*>& a_out, const void* a_base, std::size_t a_size)
+		{
+			const auto base = reinterpret_cast<std::uintptr_t>(a_base);
+			if (!IsPlausiblePointer(base)) {
+				return;
+			}
+			for (std::size_t off = 0; off + sizeof(void*) <= a_size; off += sizeof(void*)) {
+				a_out.push_back(reinterpret_cast<void*>(base + off));
+			}
+		}
+
+		void* ReadPointer(const void* a_address) noexcept
+		{
+			void* p = nullptr;
+			return SafeCopy(&p, a_address, sizeof(p)) ? p : nullptr;
+		}
+
+		// The text of a BSStringPool::Entry, if it is at most a_max bytes long.
+		std::optional<std::string> ReadPoolEntry(const RE::BSStringPool::Entry* a_entry, std::size_t a_max)
+		{
+			// Follow external entries to the one that holds the characters.
+			RE::BSStringPool::Entry header{};
+			for (int hops = 0;; ++hops) {
+				if (hops > 4 || !IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(a_entry)) || !SafeCopy(&header, a_entry, sizeof(header))) {
+					return std::nullopt;
+				}
+				if (!header.external()) {
+					break;
+				}
+				a_entry = header._right;
+			}
+			const std::size_t length = header._length;
+			if (length == 0 || length > a_max) {
+				return std::nullopt;
+			}
+			std::string buf(length + 1, '\0');
+			if (!SafeCopy(buf.data(), a_entry + 1, buf.size())) {
+				return std::nullopt;
+			}
+			// The length may or may not count the terminating NUL.
+			const auto nul = buf.find('\0');
+			if (nul == 0 || (nul != length && nul + 1 != length)) {
+				return std::nullopt;
+			}
+			buf.resize(nul);
+			return buf;
+		}
+	}
+
+	std::vector<void*> TextSlotsDeep(RE::TESForm* a_form)
+	{
+		std::vector<void*>            out;
+		std::unordered_set<uintptr_t> visited;
+		std::vector<const void*>      level{ a_form };
+		for (int depth = 0; depth <= Game::kDeepSearchLevels && !level.empty(); ++depth) {
+			std::vector<const void*> next;
+			for (const auto base : level) {
+				const auto address = reinterpret_cast<std::uintptr_t>(base);
+				if (!visited.insert(address).second) {
+					continue;
+				}
+				const auto first = out.size();
+				AddRegion(out, base, depth == 0 ? Game::kFormSearchSize : Game::kDeepSearchSize);
+				if (out.size() >= Game::kDeepSearchMaxSlots) {
+					return out;
+				}
+				for (auto i = first; i < out.size(); ++i) {
+					if (const auto p = ReadPointer(out[i]); p && IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(p))) {
+						next.push_back(p);
+					}
+				}
+			}
+			level = std::move(next);
+		}
+		return out;
+	}
+
+	std::vector<void*> TextSlots(RE::TESForm* a_form, Field a_field)
+	{
+		std::vector<void*> out;
+		const auto         base = reinterpret_cast<std::byte*>(a_form);
+		switch (a_field) {
+		case Field::kObjective:
+			for (const auto text : GetObjectiveTexts(a_form)) {
+				out.push_back(text);
+			}
+			break;
+		case Field::kResponse:
+			{
+				auto response = ReadPointer(base + Game::kTopicInfoResponsesOffset);
+				for (int i = 0; i < 64 && response && IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(response)); ++i) {
+					out.push_back(response);
+					response = ReadPointer(static_cast<std::byte*>(response) + Game::kResponseNextOffset);
+				}
+			}
+			break;
+		case Field::kMenuItem:
+			for (const auto offset : Game::kTerminalMenuItemArrays) {
+				struct
+				{
+					std::uint32_t size;
+					std::uint32_t capacity;
+					void**        data;
+				} array{};
+				if (!SafeCopy(&array, base + offset, sizeof(array))) {
+					continue;
+				}
+				// Which of the two counts is the size differs between arrays; use the larger one.
+				array.size = std::min(std::max(array.size, array.capacity), 256u);
+				if (array.size == 0) {
+					continue;
+				}
+				// Items may be stored inline or as pointers; search both ways.
+				AddRegion(out, array.data, array.size * Game::kItemSearchSize);
+				for (std::uint32_t i = 0; i < array.size; ++i) {
+					AddRegion(out, ReadPointer(array.data + i), Game::kItemSearchSize);
+				}
+			}
+			break;
+		case Field::kText:
+			if (a_form->GetFormType() == RE::FormType::kREFR) {
+				// Placed references keep their own names in extra data (map markers, display names),
+				// sometimes one pointer further away.
+				const auto ref = static_cast<RE::TESObjectREFR*>(a_form);
+				if (const auto extra = ref->extraDataList.get()) {
+					for (const auto type : { RE::ExtraDataType::kMapMarker, RE::ExtraDataType::kTextDisplayData }) {
+						const auto data = extra->GetByType(type);
+						if (!data) {
+							continue;
+						}
+						AddRegion(out, data, Game::kItemSearchSize);
+						for (std::size_t off = 0; off < Game::kItemSearchSize; off += sizeof(void*)) {
+							AddRegion(out, ReadPointer(reinterpret_cast<std::byte*>(data) + off), Game::kItemSearchSize);
+						}
+					}
+				}
+			} else {
+				AddRegion(out, a_form, Game::kFormSearchSize);
+			}
+			break;
+		default:
+			break;
+		}
+		return out;
+	}
+
+	std::optional<std::string> ReadSlotText(const void* a_slot, std::size_t a_maxLength)
+	{
+		// A BSFixedString is a pointer to a BSStringPool::Entry, followed by the characters.
+		const auto entry = static_cast<const RE::BSStringPool::Entry*>(ReadPointer(a_slot));
+		const auto full = ReadPoolEntry(entry, a_maxLength + kIdPrefixLength);
+		if (!full) {
+			return std::nullopt;
+		}
+		// Only engine strings: the pool (case-sensitive or not) must hand out this very entry for this text.
+		const RE::BSFixedStringCS pooledCS(*full);
+		const RE::BSFixedString   pooledCI(*full);
+		static_assert(sizeof(pooledCS) == sizeof(void*) && sizeof(pooledCI) == sizeof(void*));
+		if (*reinterpret_cast<const void* const*>(&pooledCS) != entry && *reinterpret_cast<const void* const*>(&pooledCI) != entry) {
+			return std::nullopt;
+		}
+		std::string_view text(*full);
+		if (text.size() >= kIdPrefixLength && text.starts_with("<ID=") && text[kIdPrefixLength - 1] == '>') {
+			text.remove_prefix(kIdPrefixLength);
+		}
+		if (text.size() > a_maxLength) {
+			return std::nullopt;
+		}
+		return std::string(text);
+	}
+
+	void WriteSlotText(void* a_slot, std::string_view a_text)
+	{
+		*static_cast<RE::BGSLocalizedString*>(a_slot) = a_text;
+	}
+
 	std::vector<std::uintptr_t> FindCallsTo(std::uintptr_t a_function)
 	{
 		std::vector<std::uintptr_t> out;

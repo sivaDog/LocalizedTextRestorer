@@ -18,4 +18,15 @@ namespace LTR::Hooks
 	[[nodiscard]] bool HasLogEntries();
 	// Returns the number of call sites patched.
 	std::size_t InstallLogEntryHooks();
+
+	// Dialogue (INFO NAM1): infos are read from their plugin when they are needed, so their lines
+	// are replaced (matched by English text) right after TESTopicInfo::Load, and once now for infos
+	// that are already loaded.
+	using TextMap = std::unordered_map<std::string, std::string>;  // English -> translation
+	void SetDialogue(RE::TESFormID a_info, TextMap a_lines);
+	[[nodiscard]] bool HasDialogue();
+	// Replaces the lines of a loaded info; returns how many were replaced.
+	std::size_t ApplyDialogue(RE::TESForm* a_info, bool a_verbose);
+	// Returns false if TESTopicInfo::Load was not found in the vtable.
+	bool InstallDialogueHook(bool a_verbose);
 }

@@ -51,10 +51,19 @@ namespace LTR::Plugin
 		std::uint64_t          fileOffset;  // offset of the record header in the file
 		std::span<const char>  data;        // decompressed record data
 		std::vector<Subrecord> subrecords;
+		std::vector<std::uint32_t> parentIDs;  // file-relative IDs of the QUST / CELL / DIAL whose child groups hold the record, outermost first
 	};
 	using RecordCallback = std::function<void(const Record& a_record)>;
 
-	[[nodiscard]] bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback, std::string& a_error);
+	// Child groups (types 6 to 10) hold placed references (label = parent CELL), dialogue infos
+	// (type 7, label = parent DIAL) and, in Starfield, a quest's topics (label = parent QUST).
+	// They are large, so they are skipped unless this returns true.
+	using ChildGroupFilter = std::function<bool(std::int32_t a_groupType, std::uint32_t a_parentID)>;
+
+	[[nodiscard]] constexpr bool IsChildGroup(std::int32_t a_type) noexcept { return a_type >= 6 && a_type <= 10; }
+
+	[[nodiscard]] bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback,
+		std::string& a_error, const ChildGroupFilter& a_childGroups = {});
 
 	[[nodiscard]] bool ReadHeader(const fs::path& a_path, Header& a_out, std::string& a_error);
 }

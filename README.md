@@ -5,7 +5,8 @@ Patch) overrides a vanilla record without changing its text, the game shows that
 This plugin shows the game's own translation instead. No translation files needed, works for
 every game language.
 
-Restores names, descriptions, quest objectives and quest log entries.
+Restores names, descriptions, quest objectives, quest log entries, dialogue (subtitles),
+terminal menu items, NPC short names, slate sender/subject lines and map marker names.
 
 ## How it decides
 

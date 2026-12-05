@@ -91,6 +91,25 @@ namespace LTR::Hooks
 			}
 			return g_getLogEntry(a_item, a_quest);
 		}
+
+		// -----------------------------------------------------------------------------------
+		// Dialogue
+		// -----------------------------------------------------------------------------------
+
+		using LoadFn = std::uint64_t (*)(RE::TESForm*, void*, void*, void*);
+
+		std::unordered_map<RE::TESFormID, TextMap> g_dialogue;  // read-only once the hook exists
+		LoadFn                                     g_topicInfoLoad = nullptr;
+		bool                                       g_dialogueVerbose = false;
+
+		std::uint64_t TopicInfoLoadHook(RE::TESForm* a_this, void* a_file, void* a_r8, void* a_r9)
+		{
+			const auto result = g_topicInfoLoad(a_this, a_file, a_r8, a_r9);
+			if (a_this) {
+				ApplyDialogue(a_this, g_dialogueVerbose);
+			}
+			return result;
+		}
 	}
 
 	void RedirectDescription(const RE::TESForm* a_form, RE::TESFile* a_file)
@@ -146,5 +165,61 @@ namespace LTR::Hooks
 			g_logEntries.clear();
 		}
 		return sites.size();
+	}
+
+	void SetDialogue(RE::TESFormID a_info, TextMap a_lines)
+	{
+		auto& lines = g_dialogue[a_info];
+		lines.merge(a_lines);
+	}
+
+	bool HasDialogue()
+	{
+		return !g_dialogue.empty();
+	}
+
+	std::size_t ApplyDialogue(RE::TESForm* a_info, bool a_verbose)
+	{
+		const auto it = g_dialogue.find(a_info->GetFormID());
+		if (it == g_dialogue.end()) {
+			return 0;
+		}
+		std::size_t maxLength = 0;
+		for (const auto& [en, tr] : it->second) {
+			maxLength = std::max(maxLength, en.size());
+		}
+		std::size_t replaced = 0;
+		for (const auto slot : Engine::TextSlots(a_info, Field::kResponse)) {
+			const auto current = Engine::ReadSlotText(slot, maxLength);
+			if (!current) {
+				continue;
+			}
+			if (const auto line = it->second.find(*current); line != it->second.end()) {
+				Engine::WriteSlotText(slot, line->second);
+				++replaced;
+				if (a_verbose) {
+					REX::INFO("  fix   INFO NAM1 {:08X} \"{:.60}\" -> \"{:.60}\"", a_info->GetFormID(), line->first, line->second);
+				}
+			}
+		}
+		return replaced;
+	}
+
+	bool InstallDialogueHook(bool a_verbose)
+	{
+		g_dialogueVerbose = a_verbose;
+		const auto vtable = REL::ID(RE::VTABLE::TESTopicInfo[0]).address();
+		const auto load = Game::kTopicInfoLoad.address();
+		for (std::size_t i = 0; i < Game::kVtableSearchSlots; ++i) {
+			const auto slot = vtable + sizeof(void*) * i;
+			if (*reinterpret_cast<const std::uintptr_t*>(slot) == load) {
+				g_topicInfoLoad = reinterpret_cast<LoadFn>(load);
+				REL::WriteSafeData(slot, reinterpret_cast<std::uintptr_t>(&TopicInfoLoadHook));
+				REX::INFO("Hooked TESTopicInfo::Load (vtable slot {:#x})", i);
+				return true;
+			}
+		}
+		REX::WARN("TESTopicInfo::Load not found; dialogue is restored only for lines already loaded");
+		return false;
 	}
 }

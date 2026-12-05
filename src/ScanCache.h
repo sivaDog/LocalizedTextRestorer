@@ -34,6 +34,7 @@ namespace LTR
 		const std::map<std::string, RE::TESFile*>&                      loaded;
 		const std::set<std::string>&                                    sources;
 		const std::map<std::string, std::unordered_set<std::uint32_t>>& needed;
+		const std::map<std::string, std::unordered_set<std::uint32_t>>& parents;
 		const std::unordered_set<std::uint32_t>&                        scanTypes;
 		const std::unordered_set<std::uint32_t>&                        nameTypes;
 	};

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Fields.h"
+
 // Access to game objects that CommonLibSF does not cover, with run-time checks.
 
 namespace LTR::Engine
@@ -27,6 +29,19 @@ namespace LTR::Engine
 
 	// Addresses of all "call rel32" instructions in the game's code that target a_function.
 	[[nodiscard]] std::vector<std::uintptr_t> FindCallsTo(std::uintptr_t a_function);
+
+	// Addresses that may hold the given field's display text in memory (see GameOffsets.h).
+	[[nodiscard]] std::vector<void*> TextSlots(RE::TESForm* a_form, Field a_field);
+
+	// Wider search for when TextSlots finds nothing: the form and what it points to, a few levels deep.
+	[[nodiscard]] std::vector<void*> TextSlotsDeep(RE::TESForm* a_form);
+
+	// The text of a slot that holds a pooled engine string, without any "<ID=...>" prefix,
+	// if it is at most a_maxLength characters long.
+	[[nodiscard]] std::optional<std::string> ReadSlotText(const void* a_slot, std::size_t a_maxLength);
+
+	// Replaces the text in a slot that ReadSlotText accepted, keeping any "<ID=...>" prefix.
+	void WriteSlotText(void* a_slot, std::string_view a_text);
 
 	// Offset from the game's image base, for log messages.
 	[[nodiscard]] std::uintptr_t ToRVA(std::uintptr_t a_address) noexcept;

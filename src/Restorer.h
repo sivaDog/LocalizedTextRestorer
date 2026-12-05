@@ -11,6 +11,8 @@ namespace LTR
 		bool                              descriptions{ true };
 		bool                              objectives{ true };
 		bool                              logEntries{ true };
+		bool                              dialogue{ true };
+		bool                              otherTexts{ true };
 		bool                              useCache{ true };
 		std::unordered_set<std::uint32_t> recordTypes;  // record types whose FULL is restored
 
@@ -25,6 +27,11 @@ namespace LTR
 				return objectives;
 			case Field::kLogEntry:
 				return logEntries;
+			case Field::kResponse:
+				return dialogue;
+			case Field::kText:
+			case Field::kMenuItem:
+				return otherTexts;
 			default:
 				return true;  // names are always restored
 			}

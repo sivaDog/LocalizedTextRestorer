@@ -11,13 +11,6 @@ namespace LTR::Plugin
 		constexpr std::uint32_t kMAST = Sig("MAST");
 		constexpr std::uint32_t kXXXX = Sig("XXXX");
 
-		// Group types whose contents are placed references, navmeshes, dialogue infos etc.
-		// None of them carry texts we restore yet, and skipping them saves a lot of I/O.
-		constexpr bool IsSkippedChildGroup(std::int32_t a_type) noexcept
-		{
-			return a_type >= 6 && a_type <= 10;
-		}
-
 #pragma pack(push, 1)
 		struct RecordHeader
 		{
@@ -126,7 +119,8 @@ namespace LTR::Plugin
 		return ReadHeaderImpl(file, a_out, end, a_error);
 	}
 
-	bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback, std::string& a_error)
+	bool ForEachRecord(const fs::path& a_path, const std::unordered_set<std::uint32_t>& a_types, const RecordCallback& a_callback,
+		std::string& a_error, const ChildGroupFilter& a_childGroups)
 	{
 		std::ifstream file(a_path, std::ios::binary);
 		if (!file) {
@@ -150,7 +144,17 @@ namespace LTR::Plugin
 		std::vector<char> raw;
 		std::vector<char> inflated;
 
+		struct OpenChildGroup
+		{
+			std::uint64_t end;
+			std::uint32_t parentID;
+		};
+		std::vector<OpenChildGroup> childGroups;  // child groups we are inside, innermost last
+
 		while (pos + sizeof(RecordHeader) <= fileSize) {
+			while (!childGroups.empty() && pos >= childGroups.back().end) {
+				childGroups.pop_back();
+			}
 			file.seekg(static_cast<std::streamoff>(pos));
 			RecordHeader hdr{};
 			if (!ReadExact(file, &hdr, sizeof(hdr))) {
@@ -159,10 +163,16 @@ namespace LTR::Plugin
 
 			if (hdr.sig == kGRUP) {
 				const auto groupType = static_cast<std::int32_t>(hdr.formID);
-				const bool skip = groupType == 0 ? !a_types.contains(hdr.flags) : IsSkippedChildGroup(groupType);
+				const bool child = IsChildGroup(groupType);
+				const bool skip = groupType == 0 ? !a_types.contains(hdr.flags) :
+				                  child          ? !(a_childGroups && a_childGroups(groupType, hdr.flags)) :
+				                                   false;
 				if (hdr.dataSize < sizeof(RecordHeader)) {
 					a_error = "corrupt group header";
 					return false;
+				}
+				if (child && !skip) {
+					childGroups.push_back({ pos + hdr.dataSize, hdr.flags });
 				}
 				pos += skip ? hdr.dataSize : sizeof(RecordHeader);
 				continue;
@@ -192,7 +202,10 @@ namespace LTR::Plugin
 					data = std::span<const char>(inflated.data(), destLen);
 				}
 
-				Record rec{ hdr.sig, hdr.formID, hdr.flags, pos, data, {} };
+				Record rec{ hdr.sig, hdr.formID, hdr.flags, pos, data, {}, {} };
+				for (const auto& g : childGroups) {
+					rec.parentIDs.push_back(g.parentID);
+				}
 				ForEachSubrecord(data, [&](std::uint32_t a_sub, std::span<const char> a_payload) {
 					rec.subrecords.push_back({ a_sub, static_cast<std::uint32_t>(a_payload.data() - data.data()), a_payload });
 					return true;

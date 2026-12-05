@@ -5,7 +5,7 @@ namespace LTR
 	namespace
 	{
 		constexpr std::uint32_t kCacheMagic = 0x4352544C;  // "LTRC"
-		constexpr std::uint32_t kCacheVersion = 1;
+		constexpr std::uint32_t kCacheVersion = 2;
 
 		std::uint64_t Fnv1a(std::uint64_t a_hash, const void* a_data, std::size_t a_size)
 		{
@@ -107,11 +107,14 @@ namespace LTR
 			key += std::format("{}|{}|{};", source, size, time);
 		}
 		std::uint64_t hash = 0xCBF29CE484222325ull;
-		for (const auto& [owner, ids] : a_input.needed) {
-			std::vector<std::uint32_t> sorted(ids.begin(), ids.end());
-			std::ranges::sort(sorted);
-			hash = Fnv1a(hash, owner.data(), owner.size());
-			hash = Fnv1a(hash, sorted.data(), sorted.size() * sizeof(std::uint32_t));
+		for (const auto* set : { &a_input.needed, &a_input.parents }) {
+			for (const auto& [owner, ids] : *set) {
+				std::vector<std::uint32_t> sorted(ids.begin(), ids.end());
+				std::ranges::sort(sorted);
+				hash = Fnv1a(hash, owner.data(), owner.size());
+				hash = Fnv1a(hash, sorted.data(), sorted.size() * sizeof(std::uint32_t));
+			}
+			hash = Fnv1a(hash, "|", 1);
 		}
 		key += std::format("{:016X}", hash);
 		return key;
