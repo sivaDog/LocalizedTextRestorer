@@ -94,6 +94,9 @@ namespace LTR::Hooks
 
 		// -----------------------------------------------------------------------------------
 		// Dialogue
+		//
+		// TESTopicInfo::Load reads an info's responses from its plugin when the game needs them.
+		// The hook replaces their lines, matched by English text, right after the original.
 		// -----------------------------------------------------------------------------------
 
 		using LoadFn = std::uint64_t (*)(RE::TESForm*, void*, void*, void*);
@@ -102,11 +105,38 @@ namespace LTR::Hooks
 		LoadFn                                     g_topicInfoLoad = nullptr;
 		bool                                       g_dialogueVerbose = false;
 
+		std::size_t ApplyDialogue(RE::TESForm* a_info)
+		{
+			const auto it = g_dialogue.find(a_info->GetFormID());
+			if (it == g_dialogue.end()) {
+				return 0;
+			}
+			std::size_t maxLength = 0;
+			for (const auto& [en, tr] : it->second) {
+				maxLength = std::max(maxLength, en.size());
+			}
+			std::size_t replaced = 0;
+			for (const auto slot : Engine::TextSlots(a_info, Field::kResponse)) {
+				const auto current = Engine::ReadSlotText(slot, maxLength);
+				if (!current) {
+					continue;
+				}
+				if (const auto line = it->second.find(*current); line != it->second.end()) {
+					Engine::WriteSlotText(slot, line->second);
+					++replaced;
+					if (g_dialogueVerbose) {
+						REX::INFO("  fix   INFO NAM1 {:08X} \"{:.60}\" -> \"{:.60}\"", a_info->GetFormID(), line->first, line->second);
+					}
+				}
+			}
+			return replaced;
+		}
+
 		std::uint64_t TopicInfoLoadHook(RE::TESForm* a_this, void* a_file, void* a_r8, void* a_r9)
 		{
 			const auto result = g_topicInfoLoad(a_this, a_file, a_r8, a_r9);
 			if (a_this) {
-				ApplyDialogue(a_this, g_dialogueVerbose);
+				ApplyDialogue(a_this);
 			}
 			return result;
 		}
@@ -178,33 +208,6 @@ namespace LTR::Hooks
 		return !g_dialogue.empty();
 	}
 
-	std::size_t ApplyDialogue(RE::TESForm* a_info, bool a_verbose)
-	{
-		const auto it = g_dialogue.find(a_info->GetFormID());
-		if (it == g_dialogue.end()) {
-			return 0;
-		}
-		std::size_t maxLength = 0;
-		for (const auto& [en, tr] : it->second) {
-			maxLength = std::max(maxLength, en.size());
-		}
-		std::size_t replaced = 0;
-		for (const auto slot : Engine::TextSlots(a_info, Field::kResponse)) {
-			const auto current = Engine::ReadSlotText(slot, maxLength);
-			if (!current) {
-				continue;
-			}
-			if (const auto line = it->second.find(*current); line != it->second.end()) {
-				Engine::WriteSlotText(slot, line->second);
-				++replaced;
-				if (a_verbose) {
-					REX::INFO("  fix   INFO NAM1 {:08X} \"{:.60}\" -> \"{:.60}\"", a_info->GetFormID(), line->first, line->second);
-				}
-			}
-		}
-		return replaced;
-	}
-
 	bool InstallDialogueHook(bool a_verbose)
 	{
 		g_dialogueVerbose = a_verbose;
@@ -221,5 +224,16 @@ namespace LTR::Hooks
 		}
 		REX::WARN("TESTopicInfo::Load not found; dialogue is restored only for lines already loaded");
 		return false;
+	}
+
+	std::size_t ApplyLoadedDialogue()
+	{
+		std::size_t replaced = 0;
+		for (const auto& [formID, lines] : g_dialogue) {
+			if (const auto info = RE::TESForm::LookupByID(formID)) {
+				replaced += ApplyDialogue(info);
+			}
+		}
+		return replaced;
 	}
 }

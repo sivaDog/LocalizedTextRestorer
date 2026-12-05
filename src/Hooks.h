@@ -1,7 +1,8 @@
 #pragma once
 
-// Texts that the engine re-reads from the plugin file every time they are shown. Both hooks
-// answer from tables that are filled once at data load, before the hook is installed.
+// Texts that the engine reads from the plugin file again later: descriptions and quest log
+// entries every time they are shown, dialogue when an info is loaded. The hooks answer from
+// tables that are filled once at data load, before the hooks are installed.
 
 namespace LTR::Hooks
 {
@@ -25,8 +26,8 @@ namespace LTR::Hooks
 	using TextMap = std::unordered_map<std::string, std::string>;  // English -> translation
 	void SetDialogue(RE::TESFormID a_info, TextMap a_lines);
 	[[nodiscard]] bool HasDialogue();
-	// Replaces the lines of a loaded info; returns how many were replaced.
-	std::size_t ApplyDialogue(RE::TESForm* a_info, bool a_verbose);
 	// Returns false if TESTopicInfo::Load was not found in the vtable.
 	bool InstallDialogueHook(bool a_verbose);
+	// Replaces the lines of infos that are already loaded; returns how many were replaced.
+	std::size_t ApplyLoadedDialogue();
 }

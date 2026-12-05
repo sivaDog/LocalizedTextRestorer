@@ -49,23 +49,18 @@ namespace LTR::Game
 	inline constexpr std::size_t kTopicInfoResponsesOffset = 0x70;
 	inline constexpr std::size_t kResponseNextOffset = 0x8;
 
-	// BGSTerminalMenu + 0x68: array of menu item pointers (two uint32 counts, pointer data), filled
-	// while ITXT is read (ID 64861); each item starts with its text. 0x40 / 0x50 are other arrays
-	// of the form that are searched as well.
-	inline constexpr std::array<std::size_t, 3> kTerminalMenuItemArrays{ 0x40, 0x50, 0x68 };
-
 	// bool TESTopicInfo::Load(TESFile*): dialogue infos are read from their plugin when needed.
 	// Its slot in the TESTopicInfo vtable is found at run time by looking for this function.
 	inline constexpr REL::ID     kTopicInfoLoad{ 68969 };
 	inline constexpr std::size_t kVtableSearchSlots = 0x60;
 
-	// How much of a form, a menu item or extra data is searched for single strings.
+	// How much of a form, or of a reference's extra data, is searched for single strings.
 	inline constexpr std::size_t kFormSearchSize = 0x480;  // > sizeof(TESNPC) (0x458) on 1.16.244
-	inline constexpr std::size_t kItemSearchSize = 0x80;
+	inline constexpr std::size_t kExtraDataSearchSize = 0x80;
 
-	// Deep search (fallback): pointers are followed this many levels, kDeepSearchSize bytes each,
-	// at most kDeepSearchMaxSlots slots in all. Terminal menu items sit two pointers away and
-	// activation prompts in a separate object.
+	// Terminal menu items (TMLM ITXT) are created while ITXT is read (ID 64861) and sit two pointers
+	// away from the form, so they are found by following pointers this many levels, kDeepSearchSize
+	// bytes each, at most kDeepSearchMaxSlots slots in all.
 	inline constexpr int         kDeepSearchLevels = 3;
 	inline constexpr std::size_t kDeepSearchSize = 0x100;
 	inline constexpr std::size_t kDeepSearchMaxSlots = 200000;

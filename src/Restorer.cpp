@@ -36,15 +36,6 @@ namespace LTR
 			return out;
 		}
 
-		// Some runtime strings carry a "<ID=XXXXXXXX>" prefix (13 chars) in front of the text.
-		std::string_view StripIdPrefix(std::string_view a_str)
-		{
-			if (a_str.size() >= 13 && a_str.starts_with("<ID=") && a_str[12] == '>') {
-				return a_str.substr(13);
-			}
-			return a_str;
-		}
-
 		std::string_view TrimNul(std::span<const char> a_data)
 		{
 			std::string_view s(a_data.data(), a_data.size());
@@ -190,7 +181,7 @@ namespace LTR
 				return Outcome::kNoName;
 			}
 			// Only touch the form if this plugin's text is still what the game shows.
-			if (StripIdPrefix(static_cast<std::string_view>(fullName->fullName)) != a_t.pt.text) {
+			if (Engine::StripIdPrefix(static_cast<std::string_view>(fullName->fullName)) != a_t.pt.text) {
 				return Outcome::kNotWinner;
 			}
 			fullName->fullName = std::string_view(a_t.translation);
@@ -492,25 +483,19 @@ namespace LTR
 						maxLength = std::max(maxLength, en.size());
 					}
 					std::unordered_set<std::string> found;
-					const auto                      replaceIn = [&](const std::vector<void*>& a_slots, bool a_onlyMissing) {
-						for (const auto slot : a_slots) {
-							const auto current = Engine::ReadSlotText(slot, maxLength);
-							if (!current || (a_onlyMissing && found.contains(*current))) {
-								continue;
-							}
-							if (const auto it = texts.find(*current); it != texts.end()) {
-								Engine::WriteSlotText(slot, it->second);
-								st.Add(field, Outcome::kRestored);
-								found.insert(it->first);
-								if (a_ctx.settings.verbose) {
-									REX::INFO("  fix   {} {} {:08X} \"{:.60}\" -> \"{:.60}\"", Plugin::SigToString(o.sig), FieldTag(field, 0), *formID, it->first, it->second);
-								}
+					for (const auto slot : Engine::TextSlots(form, field)) {
+						const auto current = Engine::ReadSlotText(slot, maxLength);
+						if (!current) {
+							continue;
+						}
+						if (const auto it = texts.find(*current); it != texts.end()) {
+							Engine::WriteSlotText(slot, it->second);
+							st.Add(field, Outcome::kRestored);
+							found.insert(it->first);
+							if (a_ctx.settings.verbose) {
+								REX::INFO("  fix   {} {} {:08X} \"{:.60}\" -> \"{:.60}\"", Plugin::SigToString(o.sig), FieldTag(field, 0), *formID, it->first, it->second);
 							}
 						}
-					};
-					replaceIn(Engine::TextSlots(form, field), false);
-					if (found.size() < texts.size() && (field == Field::kText || field == Field::kMenuItem)) {
-						replaceIn(Engine::TextSlotsDeep(form), true);
 					}
 					for (const auto& [en, tr] : texts) {
 						if (!found.contains(en)) {
@@ -523,6 +508,25 @@ namespace LTR
 				}
 			}
 			return stats;
+		}
+
+		// "N names, N descriptions, ..." in the order the log shows them.
+		std::string RestoredSummary(const std::array<std::size_t, static_cast<std::size_t>(Field::kCount)>& a_restored)
+		{
+			constexpr std::array<std::pair<Field, std::string_view>, static_cast<std::size_t>(Field::kCount)> labels{ {
+				{ Field::kName, "names" },
+				{ Field::kDesc, "descriptions" },
+				{ Field::kObjective, "quest objectives" },
+				{ Field::kLogEntry, "quest log entries" },
+				{ Field::kResponse, "dialogue lines" },
+				{ Field::kMenuItem, "menu items" },
+				{ Field::kText, "other texts" },
+			} };
+			std::string out;
+			for (const auto& [field, label] : labels) {
+				out += std::format("{}{} {}", out.empty() ? "" : ", ", a_restored[static_cast<std::size_t>(field)], label);
+			}
+			return out;
 		}
 
 		void Report(const Collected& a_collected, const std::vector<Stats>& a_stats, std::chrono::steady_clock::time_point a_started)
@@ -539,11 +543,9 @@ namespace LTR
 				for (std::size_t f = 0; f < total.size(); ++f) {
 					total[f] += st.restored[f];
 				}
-				REX::INFO("{}: {} texts | restored {} names, {} descriptions, {} objectives, {} log entries, {} dialogue lines, {} menu items, {} other{}",
-					a_collected.plugins[i].name, st.texts, st.restored[0], st.restored[1], st.restored[2], st.restored[3], st.restored[5], st.restored[6], st.restored[4], skipped);
+				REX::INFO("{}: {} texts | restored {}{}", a_collected.plugins[i].name, st.texts, RestoredSummary(st.restored), skipped);
 			}
-			REX::INFO("Restored {} names, {} descriptions, {} quest objectives, {} quest log entries, {} dialogue lines, {} menu items, {} other texts in {} ms",
-				total[0], total[1], total[2], total[3], total[5], total[6], total[4],
+			REX::INFO("Restored {} in {} ms", RestoredSummary(total),
 				std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - a_started).count());
 		}
 	}
@@ -638,19 +640,7 @@ namespace LTR
 
 		Hooks::InstallDescriptionHooks();
 		if (Hooks::HasDialogue() && Hooks::InstallDialogueHook(a_settings.verbose)) {
-			// Infos that are already loaded.
-			std::size_t now = 0;
-			for (const auto& o : collected.overrides) {
-				if (o.sig != Sig("INFO")) {
-					continue;
-				}
-				const auto owner = loaded.find(o.owner);
-				const auto formID = owner != loaded.end() ? Engine::ToRuntimeFormID(owner->second, o.localID) : std::nullopt;
-				if (const auto form = formID ? RE::TESForm::LookupByID(*formID) : nullptr) {
-					now += Hooks::ApplyDialogue(form, a_settings.verbose);
-				}
-			}
-			REX::INFO("Dialogue: {} lines replaced now, the rest when the game loads them", now);
+			REX::INFO("Dialogue: {} lines replaced now, the rest when the game loads them", Hooks::ApplyLoadedDialogue());
 		}
 		if (Hooks::HasLogEntries()) {
 			const auto sites = Hooks::InstallLogEntryHooks();

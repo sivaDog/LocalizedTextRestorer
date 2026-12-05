@@ -6,6 +6,17 @@
 
 namespace LTR::Engine
 {
+	// Some engine strings carry a "<ID=XXXXXXXX>" prefix in front of the text.
+	inline constexpr std::size_t kIdPrefixLength = 13;
+
+	[[nodiscard]] constexpr std::string_view StripIdPrefix(std::string_view a_text) noexcept
+	{
+		if (a_text.size() >= kIdPrefixLength && a_text.starts_with("<ID=") && a_text[kIdPrefixLength - 1] == '>') {
+			a_text.remove_prefix(kIdPrefixLength);
+		}
+		return a_text;
+	}
+
 	// Copies memory that may be invalid; returns false instead of crashing.
 	[[nodiscard]] bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_size) noexcept;
 
@@ -32,9 +43,6 @@ namespace LTR::Engine
 
 	// Addresses that may hold the given field's display text in memory (see GameOffsets.h).
 	[[nodiscard]] std::vector<void*> TextSlots(RE::TESForm* a_form, Field a_field);
-
-	// Wider search for when TextSlots finds nothing: the form and what it points to, a few levels deep.
-	[[nodiscard]] std::vector<void*> TextSlotsDeep(RE::TESForm* a_form);
 
 	// The text of a slot that holds a pooled engine string, without any "<ID=...>" prefix,
 	// if it is at most a_maxLength characters long.

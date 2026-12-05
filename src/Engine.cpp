@@ -155,8 +155,6 @@ namespace LTR::Engine
 
 	namespace
 	{
-		constexpr std::size_t kIdPrefixLength = 13;  // "<ID=XXXXXXXX>"
-
 		bool IsPlausiblePointer(std::uintptr_t a_value) noexcept
 		{
 			return a_value >= 0x10000 && a_value < 0x00007FFFFFFFFFFF;
@@ -209,34 +207,35 @@ namespace LTR::Engine
 			buf.resize(nul);
 			return buf;
 		}
-	}
 
-	std::vector<void*> TextSlotsDeep(RE::TESForm* a_form)
-	{
-		std::vector<void*>            out;
-		std::unordered_set<uintptr_t> visited;
-		std::vector<const void*>      level{ a_form };
-		for (int depth = 0; depth <= Game::kDeepSearchLevels && !level.empty(); ++depth) {
-			std::vector<const void*> next;
-			for (const auto base : level) {
-				const auto address = reinterpret_cast<std::uintptr_t>(base);
-				if (!visited.insert(address).second) {
-					continue;
-				}
-				const auto first = out.size();
-				AddRegion(out, base, depth == 0 ? Game::kFormSearchSize : Game::kDeepSearchSize);
-				if (out.size() >= Game::kDeepSearchMaxSlots) {
-					return out;
-				}
-				for (auto i = first; i < out.size(); ++i) {
-					if (const auto p = ReadPointer(out[i]); p && IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(p))) {
-						next.push_back(p);
+		// The form and what it points to, kDeepSearchLevels pointers deep (see GameOffsets.h).
+		std::vector<void*> DeepSlots(const RE::TESForm* a_form)
+		{
+			std::vector<void*>            out;
+			std::unordered_set<uintptr_t> visited;
+			std::vector<const void*>      level{ a_form };
+			for (int depth = 0; depth <= Game::kDeepSearchLevels && !level.empty(); ++depth) {
+				std::vector<const void*> next;
+				for (const auto base : level) {
+					const auto address = reinterpret_cast<std::uintptr_t>(base);
+					if (!visited.insert(address).second) {
+						continue;
+					}
+					const auto first = out.size();
+					AddRegion(out, base, depth == 0 ? Game::kFormSearchSize : Game::kDeepSearchSize);
+					if (out.size() >= Game::kDeepSearchMaxSlots) {
+						return out;
+					}
+					for (auto i = first; i < out.size(); ++i) {
+						if (const auto p = ReadPointer(out[i]); p && IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(p))) {
+							next.push_back(p);
+						}
 					}
 				}
+				level = std::move(next);
 			}
-			level = std::move(next);
+			return out;
 		}
-		return out;
 	}
 
 	std::vector<void*> TextSlots(RE::TESForm* a_form, Field a_field)
@@ -259,27 +258,7 @@ namespace LTR::Engine
 			}
 			break;
 		case Field::kMenuItem:
-			for (const auto offset : Game::kTerminalMenuItemArrays) {
-				struct
-				{
-					std::uint32_t size;
-					std::uint32_t capacity;
-					void**        data;
-				} array{};
-				if (!SafeCopy(&array, base + offset, sizeof(array))) {
-					continue;
-				}
-				// Which of the two counts is the size differs between arrays; use the larger one.
-				array.size = std::min(std::max(array.size, array.capacity), 256u);
-				if (array.size == 0) {
-					continue;
-				}
-				// Items may be stored inline or as pointers; search both ways.
-				AddRegion(out, array.data, array.size * Game::kItemSearchSize);
-				for (std::uint32_t i = 0; i < array.size; ++i) {
-					AddRegion(out, ReadPointer(array.data + i), Game::kItemSearchSize);
-				}
-			}
+			out = DeepSlots(a_form);
 			break;
 		case Field::kText:
 			if (a_form->GetFormType() == RE::FormType::kREFR) {
@@ -292,9 +271,9 @@ namespace LTR::Engine
 						if (!data) {
 							continue;
 						}
-						AddRegion(out, data, Game::kItemSearchSize);
-						for (std::size_t off = 0; off < Game::kItemSearchSize; off += sizeof(void*)) {
-							AddRegion(out, ReadPointer(reinterpret_cast<std::byte*>(data) + off), Game::kItemSearchSize);
+						AddRegion(out, data, Game::kExtraDataSearchSize);
+						for (std::size_t off = 0; off < Game::kExtraDataSearchSize; off += sizeof(void*)) {
+							AddRegion(out, ReadPointer(reinterpret_cast<std::byte*>(data) + off), Game::kExtraDataSearchSize);
 						}
 					}
 				}
@@ -323,10 +302,7 @@ namespace LTR::Engine
 		if (*reinterpret_cast<const void* const*>(&pooledCS) != entry && *reinterpret_cast<const void* const*>(&pooledCI) != entry) {
 			return std::nullopt;
 		}
-		std::string_view text(*full);
-		if (text.size() >= kIdPrefixLength && text.starts_with("<ID=") && text[kIdPrefixLength - 1] == '>') {
-			text.remove_prefix(kIdPrefixLength);
-		}
+		const auto text = StripIdPrefix(*full);
 		if (text.size() > a_maxLength) {
 			return std::nullopt;
 		}
