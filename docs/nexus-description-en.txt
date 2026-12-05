@@ -2,7 +2,7 @@
 
 When a non-localized plugin such as the [b]Unofficial Starfield Patch[/b] overrides a vanilla record without changing its text, the game shows that text in English. This SFSE plugin shows the game's own translation instead. No translation files needed, works for every game language.
 
-Restores names, descriptions, quest objectives and quest log entries.
+Restores names, descriptions, quest objectives, quest log entries, dialogue lines, terminal menu items, NPC short names, book texts and map marker names.
 
 [size=4][b]How it decides[/b][/size]
 [list]
@@ -14,7 +14,7 @@ Nothing is written to plugins or saves.
 
 [size=4][b]Requirements[/b][/size]
 [list]
-[*]Starfield 1.16.244 (Steam). On other versions the plugin does nothing.
+[*]Starfield (Steam), tested on 1.16.244. On other versions each feature checks itself at start-up and turns off if the game changed.
 [*]SFSE 0.2.21+
 [*]Address Library for SFSE Plugins
 [/list]
