@@ -6,7 +6,7 @@ Restores names, descriptions, quest objectives, quest log entries, dialogue line
 
 [size=4][b]How it decides[/b][/size]
 [list]
-[*][b]Identical[/b] to the master's English text → the official translation is shown.
+[*][b]Identical[/b] to the master's English text → the official translation is shown. Differences only in surrounding whitespace or letter case count as identical.
 [*][b]Different[/b] (changed on purpose by the patch author) → left as is.
 [*]A later plugin overrides the same record → that plugin wins.
 [/list]

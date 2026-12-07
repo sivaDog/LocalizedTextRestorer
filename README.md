@@ -11,6 +11,7 @@ terminal menu items, NPC short names, slate sender/subject lines and map marker 
 ## How it decides
 
 - The patch's text is **identical** to the master's English text → the official translation is shown.
+  Differences only in surrounding whitespace or letter case count as identical.
 - The text is **different** (changed on purpose by the patch author) → left as is.
 - A later plugin overrides the same record → that plugin wins.
 
