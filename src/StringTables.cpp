@@ -1,6 +1,6 @@
 #include "StringTables.h"
 
-#include <zlib.h>
+#include "Inflate.h"
 
 namespace LTR
 {
@@ -44,6 +44,97 @@ namespace LTR
 				}
 			}
 			return true;
+		}
+
+#pragma pack(push, 1)
+		struct BA2Header
+		{
+			char          magic[4];
+			std::uint32_t version;
+			char          type[4];
+			std::uint32_t fileCount;
+			std::uint64_t nameTableOffset;
+		};
+		struct GNRLEntry
+		{
+			std::uint32_t nameHash;
+			char          ext[4];
+			std::uint32_t dirHash;
+			std::uint32_t flags;
+			std::uint64_t offset;
+			std::uint32_t packedSize;  // 0 = stored uncompressed
+			std::uint32_t unpackedSize;
+			std::uint32_t align;
+		};
+#pragma pack(pop)
+		static_assert(sizeof(BA2Header) == 24 && sizeof(GNRLEntry) == 36);
+
+		// The file list of a general (GNRL) BA2 archive.
+		struct BA2Index
+		{
+			std::vector<GNRLEntry> entries;
+			std::uint64_t          nameTableOffset;
+			std::uint32_t          compression;  // 0 = zlib, 3 = lz4
+		};
+
+		std::optional<BA2Index> ReadBA2Index(std::ifstream& a_file)
+		{
+			BA2Header hdr{};
+			a_file.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+			if (!a_file || std::memcmp(hdr.magic, "BTDX", 4) != 0 || std::memcmp(hdr.type, "GNRL", 4) != 0) {
+				return std::nullopt;
+			}
+			BA2Index index{ std::vector<GNRLEntry>(hdr.fileCount), hdr.nameTableOffset, 0 };
+			if (hdr.version >= 2) {
+				std::uint64_t unk;
+				a_file.read(reinterpret_cast<char*>(&unk), 8);
+				if (hdr.version == 3) {
+					a_file.read(reinterpret_cast<char*>(&index.compression), 4);
+				}
+			}
+			a_file.read(reinterpret_cast<char*>(index.entries.data()), static_cast<std::streamsize>(index.entries.size() * sizeof(GNRLEntry)));
+			if (!a_file) {
+				return std::nullopt;
+			}
+			return index;
+		}
+
+		// Position in the file list of the file named a_name (lower case, '/' separators).
+		std::optional<std::size_t> FindEntry(std::ifstream& a_file, const BA2Index& a_index, std::string_view a_name)
+		{
+			a_file.seekg(static_cast<std::streamoff>(a_index.nameTableOffset));
+			for (std::size_t i = 0; i < a_index.entries.size(); ++i) {
+				std::uint16_t len = 0;
+				a_file.read(reinterpret_cast<char*>(&len), 2);
+				std::string name(len, '\0');
+				a_file.read(name.data(), len);
+				if (!a_file) {
+					return std::nullopt;
+				}
+				std::ranges::replace(name, '\\', '/');
+				if (ToLower(name) == a_name) {
+					return i;
+				}
+			}
+			return std::nullopt;
+		}
+
+		std::optional<std::vector<char>> ReadEntry(std::ifstream& a_file, const GNRLEntry& a_entry)
+		{
+			std::vector<char> packed(a_entry.packedSize ? a_entry.packedSize : a_entry.unpackedSize);
+			a_file.seekg(static_cast<std::streamoff>(a_entry.offset));
+			a_file.read(packed.data(), static_cast<std::streamsize>(packed.size()));
+			if (!a_file) {
+				return std::nullopt;
+			}
+			if (a_entry.packedSize == 0) {
+				return packed;
+			}
+			std::vector<char> out;
+			if (!Inflate(packed, a_entry.unpackedSize, out)) {
+				return std::nullopt;
+			}
+			return out;
 		}
 	}
 
@@ -111,90 +202,16 @@ namespace LTR
 	std::optional<std::vector<char>> StringTables::FindInArchive(const fs::path& a_archive, const std::string& a_entryName)
 	{
 		std::ifstream f(a_archive, std::ios::binary);
-		if (!f) {
+		const auto    index = f ? ReadBA2Index(f) : std::nullopt;
+		const auto    i = index ? FindEntry(f, *index, a_entryName) : std::nullopt;
+		if (!i) {
 			return std::nullopt;
 		}
-
-#pragma pack(push, 1)
-		struct BA2Header
-		{
-			char          magic[4];
-			std::uint32_t version;
-			char          type[4];
-			std::uint32_t fileCount;
-			std::uint64_t nameTableOffset;
-		};
-		struct GNRLEntry
-		{
-			std::uint32_t nameHash;
-			char          ext[4];
-			std::uint32_t dirHash;
-			std::uint32_t flags;
-			std::uint64_t offset;
-			std::uint32_t packedSize;
-			std::uint32_t unpackedSize;
-			std::uint32_t align;
-		};
-#pragma pack(pop)
-		static_assert(sizeof(BA2Header) == 24 && sizeof(GNRLEntry) == 36);
-
-		BA2Header hdr{};
-		f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-		if (!f || std::memcmp(hdr.magic, "BTDX", 4) != 0 || std::memcmp(hdr.type, "GNRL", 4) != 0) {
+		const auto& entry = index->entries[*i];
+		if (entry.packedSize != 0 && index->compression != 0) {
+			REX::WARN("{}: {} uses unsupported compression {}", a_archive.filename().string(), a_entryName, index->compression);
 			return std::nullopt;
 		}
-
-		std::uint32_t compression = 0;  // 0 = zlib, 3 = lz4
-		if (hdr.version >= 2) {
-			std::uint64_t unk;
-			f.read(reinterpret_cast<char*>(&unk), 8);
-			if (hdr.version == 3) {
-				f.read(reinterpret_cast<char*>(&compression), 4);
-			}
-		}
-
-		std::vector<GNRLEntry> entries(hdr.fileCount);
-		f.read(reinterpret_cast<char*>(entries.data()), static_cast<std::streamsize>(entries.size() * sizeof(GNRLEntry)));
-		if (!f) {
-			return std::nullopt;
-		}
-
-		f.seekg(static_cast<std::streamoff>(hdr.nameTableOffset));
-		for (std::uint32_t i = 0; i < hdr.fileCount; ++i) {
-			std::uint16_t len = 0;
-			f.read(reinterpret_cast<char*>(&len), 2);
-			std::string name(len, '\0');
-			f.read(name.data(), len);
-			if (!f) {
-				return std::nullopt;
-			}
-			std::ranges::replace(name, '\\', '/');
-			if (ToLower(name) != a_entryName) {
-				continue;
-			}
-
-			const auto& e = entries[i];
-			std::vector<char> packed(e.packedSize ? e.packedSize : e.unpackedSize);
-			f.seekg(static_cast<std::streamoff>(e.offset));
-			f.read(packed.data(), static_cast<std::streamsize>(packed.size()));
-			if (!f) {
-				return std::nullopt;
-			}
-			if (e.packedSize == 0) {
-				return packed;
-			}
-			if (compression != 0) {
-				REX::WARN("{}: {} uses unsupported compression {}", a_archive.filename().string(), a_entryName, compression);
-				return std::nullopt;
-			}
-			std::vector<char> out(e.unpackedSize);
-			uLongf            destLen = e.unpackedSize;
-			if (::uncompress(reinterpret_cast<Bytef*>(out.data()), &destLen, reinterpret_cast<const Bytef*>(packed.data()), static_cast<uLong>(packed.size())) != Z_OK) {
-				return std::nullopt;
-			}
-			out.resize(destLen);
-			return out;
-		}
-		return std::nullopt;
+		return ReadEntry(f, entry);
 	}
 }

@@ -18,7 +18,11 @@ namespace LTR::Engine
 	}
 
 	// Copies memory that may be invalid; returns false instead of crashing.
+	// Unreadable memory is detected with VirtualQuery first, so normally no exception is raised.
 	[[nodiscard]] bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_size) noexcept;
+
+	// How many SafeCopy calls still hit an access violation (memory freed right after the check).
+	[[nodiscard]] std::size_t SafeCopyFaults() noexcept;
 
 	// Runtime form ID of a record from a_file with the given file-local ID.
 	[[nodiscard]] std::optional<RE::TESFormID> ToRuntimeFormID(const RE::TESFile* a_file, std::uint32_t a_localID);

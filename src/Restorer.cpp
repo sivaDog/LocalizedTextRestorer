@@ -392,19 +392,104 @@ namespace LTR
 			return nullptr;
 		}
 
-		// Pass 3: compare each text with the master's English text and apply the translation.
+		// -----------------------------------------------------------------------------------
+		// Pass 3: compare each text with the master's English text and apply the translation
+		// -----------------------------------------------------------------------------------
+
+		const std::string* LookupString(StringTables& a_tables, const std::string& a_file, std::string_view a_language, Field a_field, std::uint32_t a_id)
+		{
+			const auto table = a_tables.Get(a_file, a_language, GetFieldInfo(a_field).table);
+			if (!table) {
+				return nullptr;
+			}
+			const auto it = table->find(a_id);
+			return it != table->end() ? &it->second : nullptr;
+		}
+
+		// Fixes that keep the meaning: surrounding whitespace and letter case.
+		bool SameText(std::string_view a_master, std::string_view a_patch)
+		{
+			return ToLower(TrimSpace(a_master)) == ToLower(TrimSpace(a_patch));
+		}
+
+		struct Translation
+		{
+			const MasterText* source;
+			std::string       text;
+		};
+
+		// The master's translation of a patch text, or why it cannot be used.
+		std::expected<Translation, Outcome> FindTranslation(StringTables& a_tables, std::string_view a_language, const MasterRecord* a_master, const PatchText& a_pt)
+		{
+			const auto mt = FindMasterText(a_master, a_pt);
+			if (!mt) {
+				return std::unexpected(Outcome::kNoSource);
+			}
+			const auto en = LookupString(a_tables, a_master->file, "en", a_pt.field, mt->stringID);
+			if (!en || !SameText(*en, a_pt.text)) {
+				return std::unexpected(Outcome::kChanged);
+			}
+			const auto tr = LookupString(a_tables, a_master->file, a_language, a_pt.field, mt->stringID);
+			if (!tr || tr->empty()) {
+				return std::unexpected(Outcome::kNoTranslation);
+			}
+			// If the patch removed surrounding whitespace (e.g. a stray line break), do the same.
+			const bool trim = TrimSpace(a_pt.text).size() == a_pt.text.size() && TrimSpace(*en).size() != en->size();
+			return Translation{ mt, std::string(trim ? TrimSpace(*tr) : *tr) };
+		}
+
+		Outcome ApplyToForm(const Context& a_ctx, const Target& a_t)
+		{
+			switch (a_t.pt.field) {
+			case Field::kName:
+				return ApplyName(a_t);
+			case Field::kDesc:
+				return ApplyDescription(a_ctx, a_t);
+			case Field::kLogEntry:
+				return ApplyLogEntry(a_t);
+			default:
+				return Outcome::kNoSource;
+			}
+		}
+
+		// English -> translation of the texts that are looked up in memory.
+		using PendingTexts = std::unordered_map<std::string, std::string>;
+
+		// Finds the texts in the form's memory by their English text and replaces them.
+		void ApplyInMemory(const Context& a_ctx, const Override& a_o, RE::TESForm* a_form, Field a_field, const PendingTexts& a_texts, Stats& a_stats)
+		{
+			std::size_t maxLength = 0;
+			for (const auto& [en, tr] : a_texts) {
+				maxLength = std::max(maxLength, en.size());
+			}
+			std::unordered_set<std::string> found;
+			for (const auto slot : Engine::TextSlots(a_form, a_field)) {
+				const auto current = Engine::ReadSlotText(slot, maxLength);
+				if (!current) {
+					continue;
+				}
+				if (const auto it = a_texts.find(*current); it != a_texts.end()) {
+					Engine::WriteSlotText(slot, it->second);
+					a_stats.Add(a_field, Outcome::kRestored);
+					found.insert(it->first);
+					if (a_ctx.settings.verbose) {
+						REX::INFO("  fix   {} {} {:08X} \"{:.60}\" -> \"{:.60}\"", Plugin::SigToString(a_o.sig), FieldTag(a_field, 0), a_form->GetFormID(), it->first, it->second);
+					}
+				}
+			}
+			for (const auto& [en, tr] : a_texts) {
+				if (!found.contains(en)) {
+					a_stats.Add(a_field, Outcome::kNotFound);
+					if (a_ctx.settings.verbose) {
+						REX::INFO("  skip  {} {} {:08X} \"{:.60}\" (not in memory)", Plugin::SigToString(a_o.sig), GetFieldInfo(a_field).tag, a_form->GetFormID(), en);
+					}
+				}
+			}
+		}
+
 		std::vector<Stats> ApplyAll(const Context& a_ctx, const Collected& a_collected, const Providers& a_providers, StringTables& a_tables)
 		{
 			std::vector<Stats> stats(a_collected.plugins.size());
-
-			const auto lookup = [&](const std::string& a_file, std::string_view a_lang, Field a_field, std::uint32_t a_id) -> const std::string* {
-				const auto table = a_tables.Get(a_file, a_lang, GetFieldInfo(a_field).table);
-				if (!table) {
-					return nullptr;
-				}
-				const auto it = table->find(a_id);
-				return it != table->end() ? &it->second : nullptr;
-			};
 
 			for (const auto& o : a_collected.overrides) {
 				auto&       st = stats[o.plugin];
@@ -415,53 +500,31 @@ namespace LTR
 				const auto formID = ownerFile != a_ctx.loaded.end() ? Engine::ToRuntimeFormID(ownerFile->second, o.localID) : std::nullopt;
 				const auto form = formID ? RE::TESForm::LookupByID(*formID) : nullptr;
 
-				// Texts found in memory by their English text (identical English shares one translation).
-				std::array<std::unordered_map<std::string, std::string>, static_cast<std::size_t>(Field::kCount)> pending;
+				// Identical English shares one translation.
+				std::array<PendingTexts, static_cast<std::size_t>(Field::kCount)> pending;
 
 				for (const auto& pt : o.texts) {
 					++st.texts;
-					const std::string* tr = nullptr;
-					const auto         outcome = [&] {
-						const auto mt = FindMasterText(master, pt);
-						if (!mt) {
-							return Outcome::kNoSource;
-						}
-						const auto en = lookup(master->file, "en", pt.field, mt->stringID);
-						if (!en || *en != pt.text) {
-							return Outcome::kChanged;
-						}
-						tr = lookup(master->file, a_ctx.language, pt.field, mt->stringID);
-						if (!tr || tr->empty()) {
-							return Outcome::kNoTranslation;
-						}
-						if (pt.field == Field::kResponse && formID) {
-							// Infos are often not loaded yet; the load hook replaces them later.
-							pending[static_cast<std::size_t>(pt.field)].emplace(pt.text, *tr);
-							return Outcome::kPending;
-						}
-						if (!form) {
-							return Outcome::kNoForm;
-						}
-						if (IsMatchedInMemory(pt.field)) {
-							pending[static_cast<std::size_t>(pt.field)].emplace(pt.text, *tr);
-							return Outcome::kPending;
-						}
-						const Target t{ o, plugin, *master, *mt, pt, form, *tr };
-						switch (pt.field) {
-						case Field::kName:
-							return ApplyName(t);
-						case Field::kDesc:
-							return ApplyDescription(a_ctx, t);
-						case Field::kLogEntry:
-							return ApplyLogEntry(t);
-						default:
-							return Outcome::kNoSource;
-						}
-					}();
+					const auto translation = FindTranslation(a_tables, a_ctx.language, master, pt);
+					Outcome    outcome;
+					if (!translation) {
+						outcome = translation.error();
+					} else if (pt.field == Field::kResponse && formID) {
+						// Infos are often not loaded yet; the load hook replaces them later.
+						pending[static_cast<std::size_t>(pt.field)].emplace(pt.text, translation->text);
+						outcome = Outcome::kPending;
+					} else if (!form) {
+						outcome = Outcome::kNoForm;
+					} else if (IsMatchedInMemory(pt.field)) {
+						pending[static_cast<std::size_t>(pt.field)].emplace(pt.text, translation->text);
+						outcome = Outcome::kPending;
+					} else {
+						outcome = ApplyToForm(a_ctx, { o, plugin, *master, *translation->source, pt, form, translation->text });
+					}
 					if (outcome != Outcome::kPending) {
 						st.Add(pt.field, outcome);
 					}
-					LogText(a_ctx.settings, outcome, o, pt, tr);
+					LogText(a_ctx.settings, outcome, o, pt, translation ? &translation->text : nullptr);
 				}
 
 				if (auto& lines = pending[static_cast<std::size_t>(Field::kResponse)]; !lines.empty()) {
@@ -472,37 +535,10 @@ namespace LTR
 					Hooks::SetDialogue(*formID, std::move(lines));
 					lines.clear();
 				}
-				for (std::size_t f = 0; f < pending.size(); ++f) {
-					const auto& texts = pending[f];
-					if (texts.empty() || !form) {
-						continue;
-					}
-					const auto  field = static_cast<Field>(f);
-					std::size_t maxLength = 0;
-					for (const auto& [en, tr] : texts) {
-						maxLength = std::max(maxLength, en.size());
-					}
-					std::unordered_set<std::string> found;
-					for (const auto slot : Engine::TextSlots(form, field)) {
-						const auto current = Engine::ReadSlotText(slot, maxLength);
-						if (!current) {
-							continue;
-						}
-						if (const auto it = texts.find(*current); it != texts.end()) {
-							Engine::WriteSlotText(slot, it->second);
-							st.Add(field, Outcome::kRestored);
-							found.insert(it->first);
-							if (a_ctx.settings.verbose) {
-								REX::INFO("  fix   {} {} {:08X} \"{:.60}\" -> \"{:.60}\"", Plugin::SigToString(o.sig), FieldTag(field, 0), *formID, it->first, it->second);
-							}
-						}
-					}
-					for (const auto& [en, tr] : texts) {
-						if (!found.contains(en)) {
-							st.Add(field, Outcome::kNotFound);
-							if (a_ctx.settings.verbose) {
-								REX::INFO("  skip  {} {} {:08X} \"{:.60}\" (not in memory)", Plugin::SigToString(o.sig), GetFieldInfo(field).tag, *formID, en);
-							}
+				if (form) {
+					for (std::size_t f = 0; f < pending.size(); ++f) {
+						if (!pending[f].empty()) {
+							ApplyInMemory(a_ctx, o, form, static_cast<Field>(f), pending[f], st);
 						}
 					}
 				}
@@ -547,6 +583,57 @@ namespace LTR
 			}
 			REX::INFO("Restored {} in {} ms", RestoredSummary(total),
 				std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - a_started).count());
+			if (const auto faults = Engine::SafeCopyFaults()) {
+				REX::WARN("{} memory reads faulted after passing the readability check", faults);
+			}
+		}
+
+		// -----------------------------------------------------------------------------------
+		// Set-up
+		// -----------------------------------------------------------------------------------
+
+		std::vector<RE::TESFile*> GetLoadOrder(const RE::TESDataHandler& a_dataHandler)
+		{
+			std::vector<RE::TESFile*> out;
+			const auto&               files = a_dataHandler.compiledFileCollection;
+			for (const auto* list : { &files.files, &files.mediumFiles, &files.smallFiles }) {
+				for (const auto file : *list) {
+					if (file) {
+						out.push_back(file);
+					}
+				}
+			}
+			return out;
+		}
+
+		// Record types to read: everything with a restorable name, plus quests and what the settings enable.
+		std::unordered_set<std::uint32_t> ScanTypes(const Settings& a_settings)
+		{
+			auto out = a_settings.recordTypes;
+			out.insert(Sig("QUST"));
+			if (a_settings.dialogue) {
+				out.insert({ Sig("DIAL"), Sig("INFO") });  // infos live in the DIAL group
+			}
+			if (a_settings.otherTexts) {
+				out.insert({ Sig("CELL"), Sig("WRLD"), Sig("REFR"), Sig("NPC_"), Sig("BOOK"), Sig("TMLM") });  // references live in the CELL / WRLD groups
+			}
+			return out;
+		}
+
+		// The hooks that show the texts ApplyAll handed to them.
+		void InstallHooks(const Settings& a_settings)
+		{
+			Hooks::InstallDescriptionHooks();
+			if (Hooks::HasDialogue() && Hooks::InstallDialogueHook(a_settings.verbose)) {
+				REX::INFO("Dialogue: {} lines replaced now, the rest when the game loads them", Hooks::ApplyLoadedDialogue());
+			}
+			if (Hooks::HasLogEntries()) {
+				const auto sites = Hooks::InstallLogEntryHooks();
+				REX::INFO("Hooked {} GetLogEntry call sites", sites);
+				if (sites == 0) {
+					REX::WARN("No call to GetLogEntry found; quest log entries are not restored on this game version");
+				}
+			}
 		}
 	}
 
@@ -595,16 +682,11 @@ namespace LTR
 			return;
 		}
 
+		const auto loadOrder = GetLoadOrder(*dataHandler);
 		// Loaded plugins, by lower-case file name.
 		std::map<std::string, RE::TESFile*> loaded;
-		std::vector<RE::TESFile*>           loadOrder;
-		for (const auto* list : { &dataHandler->compiledFileCollection.files, &dataHandler->compiledFileCollection.mediumFiles, &dataHandler->compiledFileCollection.smallFiles }) {
-			for (const auto file : *list) {
-				if (file) {
-					loaded.emplace(ToLower(file->fileName), file);
-					loadOrder.push_back(file);
-				}
-			}
+		for (const auto file : loadOrder) {
+			loaded.emplace(ToLower(file->fileName), file);
 		}
 		REX::INFO("{} plugins loaded", loadOrder.size());
 		// If the load order cannot be read, the game's data structures changed: do nothing.
@@ -613,16 +695,7 @@ namespace LTR
 			return;
 		}
 
-		// Record types to read: everything with a restorable name, plus quests.
-		auto scanTypes = a_settings.recordTypes;
-		scanTypes.insert(Sig("QUST"));
-		if (a_settings.dialogue) {
-			scanTypes.insert({ Sig("DIAL"), Sig("INFO") });  // infos live in the DIAL group
-		}
-		if (a_settings.otherTexts) {
-			scanTypes.insert({ Sig("CELL"), Sig("WRLD"), Sig("REFR"), Sig("NPC_"), Sig("BOOK"), Sig("TMLM") });  // references live in the CELL / WRLD groups
-		}
-
+		const auto scanTypes = ScanTypes(a_settings);
 		const auto collected = CollectOverrides(a_settings, dataDir, loadOrder, scanTypes);
 		if (collected.overrides.empty()) {
 			REX::INFO("No non-localized plugin overrides any text. Done.");
@@ -638,18 +711,7 @@ namespace LTR
 		StringTables tables(dataDir);
 		const auto   stats = ApplyAll({ a_settings, language, loaded, descriptionsUsable }, collected, providers, tables);
 
-		Hooks::InstallDescriptionHooks();
-		if (Hooks::HasDialogue() && Hooks::InstallDialogueHook(a_settings.verbose)) {
-			REX::INFO("Dialogue: {} lines replaced now, the rest when the game loads them", Hooks::ApplyLoadedDialogue());
-		}
-		if (Hooks::HasLogEntries()) {
-			const auto sites = Hooks::InstallLogEntryHooks();
-			REX::INFO("Hooked {} GetLogEntry call sites", sites);
-			if (sites == 0) {
-				REX::WARN("No call to GetLogEntry found; quest log entries are not restored on this game version");
-			}
-		}
-
+		InstallHooks(a_settings);
 		Report(collected, stats, started);
 	}
 }

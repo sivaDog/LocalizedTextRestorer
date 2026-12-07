@@ -9,7 +9,19 @@ namespace LTR::Engine
 		using ComponentLookup = void** (*)(const RE::TESForm*, void**, const void*, const RE::BSFixedString*);
 		using HandleRelease = void (*)(void**);
 
-		// No C++ objects here: __try cannot be used in a function that needs unwinding.
+		std::atomic<std::size_t> g_faults{ 0 };
+
+		// No C++ objects in the two functions below: __try cannot be used in a function that needs unwinding.
+		bool GuardedCopy(void* a_dst, const void* a_src, std::size_t a_size) noexcept
+		{
+			__try {
+				std::memcpy(a_dst, a_src, a_size);
+				return true;
+			} __except (1) {
+				return false;
+			}
+		}
+
 		RE::BaseFormComponent* CallLookupComponent(ComponentLookup a_lookup, HandleRelease a_release, const RE::TESForm* a_form, const RE::BSFixedString* a_type) noexcept
 		{
 			__try {
@@ -41,6 +53,50 @@ namespace LTR::Engine
 			return type;
 		}
 
+		bool IsReadableProtection(std::uint32_t a_protect) noexcept
+		{
+			constexpr std::uint32_t kExecuteWriteCopy = 0x80;  // not defined in REX::W32
+			constexpr std::uint32_t kGuard = 0x100;
+			constexpr std::uint32_t kReadable = REX::W32::PAGE_READONLY | REX::W32::PAGE_READWRITE | REX::W32::PAGE_WRITECOPY |
+			                                    REX::W32::PAGE_EXECUTE_READ | REX::W32::PAGE_EXECUTE_READWRITE | kExecuteWriteCopy;
+			return (a_protect & kReadable) != 0 && (a_protect & kGuard) == 0;
+		}
+
+		// Asks the OS instead of touching the memory, so that other mods' exception handlers
+		// (crash loggers, crash "preventers") never see an access violation from us.
+		bool IsReadable(const void* a_address, std::size_t a_size) noexcept
+		{
+			// Readable regions seen so far (begin -> end). A search jumps between forms and the
+			// string pool, so one remembered region is not enough. Stale entries are harmless:
+			// GuardedCopy still catches memory that was freed since.
+			thread_local std::map<std::uintptr_t, std::uintptr_t> readable;
+
+			auto       address = reinterpret_cast<std::uintptr_t>(a_address);
+			const auto end = address + a_size;
+			if (end < address) {
+				return false;
+			}
+			while (address < end) {
+				if (auto it = readable.upper_bound(address); it != readable.begin() && address < (--it)->second) {
+					address = it->second;
+					continue;
+				}
+				REX::W32::MEMORY_BASIC_INFORMATION info{};
+				if (REX::W32::VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != sizeof(info) ||
+					info.state != REX::W32::MEM_COMMIT || !IsReadableProtection(info.protect)) {
+					return false;
+				}
+				const auto begin = reinterpret_cast<std::uintptr_t>(info.baseAddress);
+				const auto regionEnd = begin + info.regionSize;
+				for (auto it = readable.lower_bound(begin); it != readable.end() && it->first < regionEnd;) {
+					it = readable.erase(it);  // stale entries overlapping the region
+				}
+				readable[begin] = regionEnd;
+				address = regionEnd;
+			}
+			return true;
+		}
+
 		std::uintptr_t VtableOf(const void* a_object) noexcept
 		{
 			std::uintptr_t vtable = 0;
@@ -50,12 +106,20 @@ namespace LTR::Engine
 
 	bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_size) noexcept
 	{
-		__try {
-			std::memcpy(a_dst, a_src, a_size);
-			return true;
-		} __except (1) {
+		if (!IsReadable(a_src, a_size)) {
 			return false;
 		}
+		// Another thread can still free the memory between the check and the copy.
+		if (!GuardedCopy(a_dst, a_src, a_size)) {
+			g_faults.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		return true;
+	}
+
+	std::size_t SafeCopyFaults() noexcept
+	{
+		return g_faults.load(std::memory_order_relaxed);
 	}
 
 	std::uintptr_t ToRVA(std::uintptr_t a_address) noexcept
@@ -208,6 +272,40 @@ namespace LTR::Engine
 			return buf;
 		}
 
+		// The responses of a dialogue info, a linked list.
+		std::vector<void*> ResponseSlots(RE::TESForm* a_info)
+		{
+			std::vector<void*> out;
+			auto               response = ReadPointer(reinterpret_cast<std::byte*>(a_info) + Game::kTopicInfoResponsesOffset);
+			for (int i = 0; i < 64 && response && IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(response)); ++i) {
+				out.push_back(response);
+				response = ReadPointer(static_cast<std::byte*>(response) + Game::kResponseNextOffset);
+			}
+			return out;
+		}
+
+		// Placed references keep their own names in extra data (map markers, display names),
+		// sometimes one pointer further away.
+		std::vector<void*> ExtraDataSlots(RE::TESObjectREFR* a_ref)
+		{
+			std::vector<void*> out;
+			const auto         extra = a_ref->extraDataList.get();
+			if (!extra) {
+				return out;
+			}
+			for (const auto type : { RE::ExtraDataType::kMapMarker, RE::ExtraDataType::kTextDisplayData }) {
+				const auto data = extra->GetByType(type);
+				if (!data) {
+					continue;
+				}
+				AddRegion(out, data, Game::kExtraDataSearchSize);
+				for (std::size_t off = 0; off < Game::kExtraDataSearchSize; off += sizeof(void*)) {
+					AddRegion(out, ReadPointer(reinterpret_cast<std::byte*>(data) + off), Game::kExtraDataSearchSize);
+				}
+			}
+			return out;
+		}
+
 		// The form and what it points to, kDeepSearchLevels pointers deep (see GameOffsets.h).
 		std::vector<void*> DeepSlots(const RE::TESForm* a_form)
 		{
@@ -241,7 +339,6 @@ namespace LTR::Engine
 	std::vector<void*> TextSlots(RE::TESForm* a_form, Field a_field)
 	{
 		std::vector<void*> out;
-		const auto         base = reinterpret_cast<std::byte*>(a_form);
 		switch (a_field) {
 		case Field::kObjective:
 			for (const auto text : GetObjectiveTexts(a_form)) {
@@ -249,34 +346,14 @@ namespace LTR::Engine
 			}
 			break;
 		case Field::kResponse:
-			{
-				auto response = ReadPointer(base + Game::kTopicInfoResponsesOffset);
-				for (int i = 0; i < 64 && response && IsPlausiblePointer(reinterpret_cast<std::uintptr_t>(response)); ++i) {
-					out.push_back(response);
-					response = ReadPointer(static_cast<std::byte*>(response) + Game::kResponseNextOffset);
-				}
-			}
+			out = ResponseSlots(a_form);
 			break;
 		case Field::kMenuItem:
 			out = DeepSlots(a_form);
 			break;
 		case Field::kText:
 			if (a_form->GetFormType() == RE::FormType::kREFR) {
-				// Placed references keep their own names in extra data (map markers, display names),
-				// sometimes one pointer further away.
-				const auto ref = static_cast<RE::TESObjectREFR*>(a_form);
-				if (const auto extra = ref->extraDataList.get()) {
-					for (const auto type : { RE::ExtraDataType::kMapMarker, RE::ExtraDataType::kTextDisplayData }) {
-						const auto data = extra->GetByType(type);
-						if (!data) {
-							continue;
-						}
-						AddRegion(out, data, Game::kExtraDataSearchSize);
-						for (std::size_t off = 0; off < Game::kExtraDataSearchSize; off += sizeof(void*)) {
-							AddRegion(out, ReadPointer(reinterpret_cast<std::byte*>(data) + off), Game::kExtraDataSearchSize);
-						}
-					}
-				}
+				out = ExtraDataSlots(static_cast<RE::TESObjectREFR*>(a_form));
 			} else {
 				AddRegion(out, a_form, Game::kFormSearchSize);
 			}

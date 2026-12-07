@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -32,6 +33,13 @@ namespace LTR
 		std::string out(a_str);
 		std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c); });
 		return out;
+	}
+
+	inline std::string_view TrimSpace(std::string_view a_str) noexcept
+	{
+		constexpr std::string_view kSpace = " \t\r\n";
+		const auto                 first = a_str.find_first_not_of(kSpace);
+		return first == std::string_view::npos ? std::string_view{} : a_str.substr(first, a_str.find_last_not_of(kSpace) - first + 1);
 	}
 
 	// Full path of a loaded module; nullptr = the game executable.

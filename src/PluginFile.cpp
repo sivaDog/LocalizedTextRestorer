@@ -1,6 +1,6 @@
 #include "PluginFile.h"
 
-#include <zlib.h>
+#include "Inflate.h"
 
 namespace LTR::Plugin
 {
@@ -188,18 +188,13 @@ namespace LTR::Plugin
 
 				std::span<const char> data(raw);
 				if ((hdr.flags & kFlagCompressed) != 0 && raw.size() >= 4) {
-					std::uint32_t outSize;
-					std::memcpy(&outSize, raw.data(), 4);
-					inflated.resize(outSize);
-					uLongf destLen = outSize;
-					const auto rc = ::uncompress(
-						reinterpret_cast<Bytef*>(inflated.data()), &destLen,
-						reinterpret_cast<const Bytef*>(raw.data() + 4), static_cast<uLong>(raw.size() - 4));
-					if (rc != Z_OK) {
+					std::uint32_t size;
+					std::memcpy(&size, raw.data(), 4);
+					if (!Inflate(std::span<const char>(raw).subspan(4), size, inflated)) {
 						pos = next;
 						continue;  // ignore a single broken record rather than aborting
 					}
-					data = std::span<const char>(inflated.data(), destLen);
+					data = inflated;
 				}
 
 				Record rec{ hdr.sig, hdr.formID, hdr.flags, pos, data, {}, {} };
